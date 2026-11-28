@@ -14,16 +14,22 @@ import shutil
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate, Shard
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_distributed import (
+    MultiProcessTestCase,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_fsdp import FSDPTest
 from torch.testing._internal.common_utils import run_tests, TestCase
 
@@ -500,6 +506,145 @@ class TestDeepSeekV3Training(FSDPTest):
             dist.barrier()
             if self.rank == 0:
                 shutil.rmtree(path[0])
+
+
+@unittest.skipUnless(dist.is_gloo_available(), "needs Gloo")
+class TestDeepSeekV3CheckpointResume(MultiProcessTestCase):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(Path(self.file_name).unlink, missing_ok=True)
+        self.addCleanup(
+            shutil.rmtree, self.file_name + ".checkpoints", ignore_errors=True
+        )
+        self._spawn_processes()
+
+    def _training_state(self, seed):
+        torch.manual_seed(seed)
+        model = torch.nn.Linear(4, 2)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.9)
+        return dict(
+            model=model,
+            optimizers={"adamw": optimizer},
+            schedulers={"adamw": scheduler},
+            data=SyntheticBatches(
+                vocab_size=16, batch_size=1, seq_len=4, rank=self.rank
+            ),
+        )
+
+    def _train_step(self, state):
+        batch = next(state["data"])
+        model = state["model"]
+        model(batch["input"].float()).square().mean().backward()
+        for param in model.parameters():
+            dist.all_reduce(param.grad)
+            param.grad.div_(self.world_size)
+        optimizer = state["optimizers"]["adamw"]
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        state["schedulers"]["adamw"].step()
+        return batch
+
+    def _assert_training_state(self, restored, reference, step):
+        def checkpoint_state(state):
+            return train.checkpoint_state(
+                state["model"], state["optimizers"], state["schedulers"], step
+            )
+
+        self.assertEqual(
+            checkpoint_state(restored), checkpoint_state(reference), atol=0, rtol=0
+        )
+        self.assertEqual(restored["data"].state_dict(), reference["data"].state_dict())
+
+    def test_resume_skips_incomplete_checkpoints(self) -> None:
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{self.file_name}",
+            rank=self.rank,
+            world_size=self.world_size,
+            timeout=timedelta(seconds=60),
+        )
+        root = Path(self.file_name + ".checkpoints")
+        step10, step20 = root / "step-10", root / "step-20"
+        if self.rank == 0:
+            step20.mkdir(parents=True)
+        dist.barrier()
+        self.assertIsNone(train.latest_checkpoint(root))
+
+        reference = self._training_state(seed=0)
+        # The saved cursor must differ by rank as well as the generated batches.
+        for _ in range(self.rank):
+            next(reference["data"])
+        self._train_step(reference)
+        for path, step in ((step10, 10), (step20, 20)):
+            # Write the format from before staged publication.
+            dcp.save(
+                train.checkpoint_state(
+                    reference["model"],
+                    reference["optimizers"],
+                    reference["schedulers"],
+                    step,
+                ),
+                checkpoint_id=path,
+            )
+            if step == 10 or self.rank == 0:
+                torch.save(
+                    reference["data"].state_dict(), path / f"data_rank{self.rank}.pt"
+                )
+            dist.barrier()
+            self.assertEqual(train.latest_checkpoint(root), str(step10))
+
+        cursor = step20 / "data_rank1.pt"
+        if self.rank == 1:
+            torch.save(reference["data"].state_dict(), cursor)
+            with cursor.open("r+b") as file:
+                file.truncate(64)
+        dist.barrier()
+        self.assertEqual(train.latest_checkpoint(root), str(step10))
+
+        if self.rank == 1:
+            torch.save(reference["data"].state_dict(), cursor)
+        else:
+            metadata = dcp.FileSystemReader(step20).read_metadata()
+            shard_name = next(iter(metadata.storage_data.values())).relative_path
+            with (step20 / shard_name).open("r+b") as shard:
+                shard.truncate(0)
+            (root / "step-invalid").mkdir()
+            (root / "step-999").touch()
+        dist.barrier()
+        self.assertEqual(train.latest_checkpoint(root), str(step10))
+
+        data = reference["data"]
+        with patch.object(
+            data,
+            "state_dict",
+            wraps=data.state_dict,
+            side_effect=OSError("interrupted data save") if self.rank == 1 else None,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "interrupted data save"):
+                train.save_checkpoint(root / "step-30", step=30, **reference)
+        self.assertFalse((root / "step-30").exists())
+        selected = train.latest_checkpoint(root)
+        self.assertEqual(selected, str(step10))
+
+        restored = self._training_state(seed=1)
+        self.assertEqual(train.load_checkpoint(selected, **restored), 10)
+        self._assert_training_state(restored, reference, step=10)
+        self.assertEqual(self._train_step(restored), self._train_step(reference))
+        self._assert_training_state(restored, reference, step=11)
+
+        # Retrying the incomplete step publishes a complete checkpoint.
+        train.save_checkpoint(step20, step=20, **reference)
+        self.assertEqual(train.latest_checkpoint(root), str(step20))
+        self._train_step(restored)
+        with self.assertRaisesRegex(RuntimeError, "Checkpoint already exists"):
+            train.save_checkpoint(step20, step=20, **restored)
+        self.assertEqual(train.load_checkpoint(str(step20), **restored), 20)
+        self._assert_training_state(restored, reference, step=20)
 
 
 if __name__ == "__main__":
