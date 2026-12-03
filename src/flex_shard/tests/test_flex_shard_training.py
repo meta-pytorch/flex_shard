@@ -17,6 +17,8 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointWrapper,
 )
 from torch.distributed.device_mesh import init_device_mesh
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.nn.utils.stateless import _reparametrize_module
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTest, get_devtype
 from torch.testing._internal.common_utils import run_tests
@@ -27,7 +29,11 @@ from torch.utils.checkpoint import (
     create_selective_checkpoint_contexts,
 )
 
-from .. import BucketSpec, flex_shard, MixedPrecisionPolicy
+from .. import (
+    BucketSpec,
+    flex_shard,
+    MixedPrecisionPolicy,
+)
 from ..custom_placements.block_shard import (
     BlockShard,
     BucketedBlockShard,
@@ -1509,6 +1515,116 @@ class TestFlexShardTraining(FSDPTest):
         self.assertIn("_c10d_functional.wait_tensor", subgraph_targets)
 
     @skip_if_lt_x_gpu(2)
+    def test_make_fx_traces_reparameterized_bucket_collectives(self):
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        placements = {
+            "shard": per_param_placements,
+            "shard_grad_dtype_override": per_param_placements,
+            "shard_nonzero_dim": lambda named_params, mesh: {
+                fqn: (Shard(1 if param.ndim > 1 else 0),) for fqn, param in named_params
+            },
+            "block": lambda named_params, mesh: {
+                fqn: (BlockShard((1, 1)),) for fqn, param in named_params
+            },
+        }
+        for name, placement_fn in placements.items():
+            with self.subTest(placement=name):
+                torch.manual_seed(42)
+                model = torch.nn.Sequential(
+                    torch.nn.Linear(8, 6),
+                    torch.nn.ReLU(),
+                    torch.nn.Linear(6, 3 if name.startswith("shard") else 6),
+                ).to(device_type)
+                if name == "shard_grad_dtype_override":
+                    model.to(torch.bfloat16)
+                    for param in model.parameters():
+                        param.grad_dtype = torch.float32
+                flex_shard(
+                    model,
+                    buckets=[
+                        BucketSpec(
+                            [pattern],
+                            placement_fn=placement_fn,
+                            mesh=mesh,
+                            mp_policy=MixedPrecisionPolicy(
+                                param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+                            ),
+                            reshard_after_forward=True,
+                        )
+                        for pattern in ("0.*", "2.*")
+                    ],
+                )
+                params = dict(model.named_parameters())
+                buckets = [
+                    storage._runtime()[1] for storage in model.sharded_bucket_storages
+                ]
+                cached_params = [bucket.bucket_params for bucket in buckets]
+                x = torch.randn(4, 8, device=device_type, dtype=torch.bfloat16)
+
+                def forward_backward(params, x):
+                    with _reparametrize_module(model, params):
+                        loss = model(x).sum()
+                        grads = torch.autograd.grad(loss, tuple(params.values()))
+                    return loss, grads
+
+                with torch.compiler.config.patch(compile_on_one_rank=True):
+                    gm = make_fx(forward_backward, tracing_mode="fake")(params, x)
+                for bucket, cached in zip(buckets, cached_params, strict=True):
+                    self.assertIs(bucket.bucket_params, cached)
+                    self.assertEqual(bucket._tracing_sharded_params, [])
+                for fqn, param in model.named_parameters():
+                    self.assertIs(param, params[fqn])
+                self.assertTrue(
+                    any(
+                        getattr(node.target, "_schema", None) is not None
+                        and node.target._schema.is_mutable
+                        for node in gm.graph.nodes
+                    )
+                )
+                for collective in (
+                    torch.ops._c10d_functional.all_gather_into_tensor.default,
+                    torch.ops._c10d_functional.reduce_scatter_tensor.default,
+                ):
+                    launches = [
+                        node for node in gm.graph.nodes if node.target == collective
+                    ]
+                    self.assertEqual(len(launches), len(buckets))
+
+                # Changed graph inputs must supply the parameters, rather than the
+                # runtime's cached live tensors becoming constants in the graph.
+                # Preserve the bucket's parameter aliases in the new inputs.
+                cloned_storages = {}
+                changed_params = {}
+                for fqn, param in params.items():
+                    storage = param.untyped_storage()
+                    key = storage.data_ptr()
+                    if key not in cloned_storages:
+                        cloned_storages[key] = (
+                            param.detach()
+                            .as_strided(
+                                (storage.nbytes() // param.element_size(),), (1,), 0
+                            )
+                            .clone()
+                            * 0.5
+                        )
+                    changed_params[fqn] = cloned_storages[key].as_strided(
+                        param.shape, param.stride(), param.storage_offset()
+                    )
+                for fqn, param in params.items():
+                    changed_params[fqn].grad_dtype = param.grad_dtype
+                with torch.no_grad():
+                    actual_loss, actual_grads = gm(changed_params, x)
+                    for fqn, param in params.items():
+                        param.copy_(changed_params[fqn])
+                expected_loss = model(x).sum()
+                expected_loss.backward()
+                self.assertEqual(actual_loss, expected_loss, atol=0, rtol=0)
+                for actual_grad, param in zip(
+                    actual_grads, params.values(), strict=True
+                ):
+                    self.assertEqual(actual_grad, param.grad, atol=0, rtol=0)
+
+    @skip_if_lt_x_gpu(2)
     def test_unshard_leaves_no_memory_on_flex_shard_stream(self):
         # A pipeline schedule unshards each stage with async_op=True. As in
         # FSDP2, the all-gather buffers belong to the current stream, so after
@@ -2192,6 +2308,7 @@ class TestFlexShardTraining(FSDPTest):
 
         placement_fns = {
             "shard": per_param_placements,
+            "shard_grad_dtype_override": per_param_placements,
             "block_shard": lambda named_params, _mesh: {
                 fqn: (block_shard,) for fqn, _ in named_params
             },
