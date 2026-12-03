@@ -4,6 +4,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from .bucket_runtime import (
+    FSDP_PARAM_FQNS_META,
+    FSDP_MESH_AXIS_NAMES_META,
+    FSDP_CALL_ID_META,
+)
 from .bucket_storage import BucketSpec, MixedPrecisionPolicy, OffloadPolicy, PlacementFn
 from .checkpoint import (
     get_flex_shard_global_layouts,
@@ -33,6 +38,9 @@ from .sharded_param import (
 )
 
 __all__ = [
+    "FSDP_PARAM_FQNS_META",
+    "FSDP_MESH_AXIS_NAMES_META",
+    "FSDP_CALL_ID_META",
     "BucketParamStorageLayout",
     "BucketSpec",
     "BucketStorageLayout",

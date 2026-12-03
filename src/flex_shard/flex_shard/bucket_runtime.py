@@ -10,6 +10,7 @@ import dataclasses
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from itertools import count
 from types import ModuleType
 from typing import Any
 
@@ -17,6 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import _get_device_handle
+from torch.fx.traceback import annotate
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from torch.utils._pytree import tree_leaves, tree_map_only
 from torch.utils.hooks import RemovableHandle
@@ -41,6 +43,18 @@ from .utils import (
 
 _EAGER_COMM_CONTEXTS_ATTR = "_flex_shard_eager_comm_contexts"
 _MAX_PENDING_REDUCE_GRADS_ATTR = "_flex_shard_max_pending_reduce_grads"
+
+FSDP_PARAM_FQNS_META = "fsdp_param_fqns"
+FSDP_MESH_AXIS_NAMES_META = "fsdp_mesh_axis_names"
+FSDP_CALL_ID_META = "fsdp_call_id"
+
+_fsdp_call_ids = count()
+
+
+@torch.compiler.assume_constant_result
+def _next_fsdp_call_id() -> int:
+    """Allocate an id during capture without Dynamo guards on iterator state."""
+    return next(_fsdp_call_ids)
 
 
 @dataclass
@@ -1555,7 +1569,7 @@ class BucketRuntime:
             for param in self.bucket_params
         ]
         self._tracing_sharded_params.append(local_shards)
-        full_params = _BucketUnshard.apply(self, *local_shards)
+        full_params = _BucketUnshard.apply(self, _next_fsdp_call_id(), *local_shards)
         self._swap_in_params(list(full_params))
 
 
@@ -1592,20 +1606,32 @@ class _BucketUnshard(torch.autograd.Function):
     Forward all-gathers the bucket and backward reduce-scatters its gradients
     with synchronous functional collectives, returning the local-shard grads
     through autograd. Graph passes own scheduling and buffer lifetimes.
+    Each application carries tuple parameter and mesh provenance, plus a
+    capture-time call id shared with its backward.
     """
 
     @staticmethod
     def forward(
         ctx: Any,
         bucket: BucketRuntime,
+        call_id: int,
         *local_shards: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         ctx.bucket = bucket
-        full_params = (
-            bucket.begin_unshard([shard.detach() for shard in local_shards])
-            .finish()
-            .full_params
-        )
+        ctx.call_id = call_id
+        with annotate(
+            {
+                FSDP_PARAM_FQNS_META: tuple(info.fqn for info in bucket.infos),
+                FSDP_MESH_AXIS_NAMES_META: bucket.bucket_storage._mesh.mesh_dim_names
+                or (),
+                FSDP_CALL_ID_META: ctx.call_id,
+            }
+        ):
+            full_params = (
+                bucket.begin_unshard([shard.detach() for shard in local_shards])
+                .finish()
+                .full_params
+            )
         frozen_params = [
             full_param
             for full_param, shard in zip(full_params, local_shards, strict=True)
@@ -1635,24 +1661,32 @@ class _BucketUnshard(torch.autograd.Function):
             indices.append(idx)
         if grads:
             # Frozen outputs still get zero grads, which eager never sees.
-            trainable = [ctx.needs_input_grad[idx + 1] for idx in indices]
+            trainable = [ctx.needs_input_grad[idx + 2] for idx in indices]
             infos = _promote_reduce_dtype_over_grads(grads, infos, trainable)
             # Compile does not declare output grad dtypes, so grads arrive in
             # each output's dtype; the reduce-scatter copy-in casts them to the
             # bucket's reduce dtype as it copies.
-            sharded_grads = begin_reduce_grad(
-                grads,
-                infos,
-                bucket.bucket_storage.reduce_mesh,
-                bucket.bucket_storage.gradient_reduction,
-                bucket.context.reduce_grad_stream,
-                debug_fqn=bucket.debug_fqn,
-            ).finish()
-            # Inputs are the sharded params, so autograd casts each grad to
-            # that leaf's grad_dtype before accumulating it.
-            for idx, sharded_grad in zip(indices, sharded_grads, strict=True):
-                input_grads[idx] = sharded_grad
-        return (None, *input_grads)
+            with annotate(
+                {
+                    FSDP_PARAM_FQNS_META: tuple(info.fqn for info in infos),
+                    FSDP_MESH_AXIS_NAMES_META: bucket.bucket_storage.reduce_mesh.mesh_dim_names
+                    or (),
+                    FSDP_CALL_ID_META: ctx.call_id,
+                }
+            ):
+                sharded_grads = begin_reduce_grad(
+                    grads,
+                    infos,
+                    bucket.bucket_storage.reduce_mesh,
+                    bucket.bucket_storage.gradient_reduction,
+                    bucket.context.reduce_grad_stream,
+                    debug_fqn=bucket.debug_fqn,
+                ).finish()
+                # Inputs are the sharded params, so autograd casts each grad to
+                # that leaf's grad_dtype before accumulating it.
+                for idx, sharded_grad in zip(indices, sharded_grads, strict=True):
+                    input_grads[idx] = sharded_grad
+        return (None, None, *input_grads)
 
 
 def _promote_reduce_dtype_over_grads(
