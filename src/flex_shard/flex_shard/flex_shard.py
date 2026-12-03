@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "FlexShardModule",
     "flex_shard",
     "relayout_bucket",
 ]

@@ -15,6 +15,8 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import _get_device_handle
 
 from .placement_contract import PlacementPreparedUnshard, PlacementUnshardResult
+from .utils import is_graph_tracing
+
 
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
@@ -110,7 +112,7 @@ def begin_bucket_unshard(
     """
     placement = _get_bucket_placement(infos, "unshard")
 
-    if torch.compiler.is_compiling():
+    if is_graph_tracing():
         prepared = placement.prepare_unshard_bucket(tensors, infos, mesh, debug_fqn)
         result = _run_and_finish_unshard(prepared)
         return SyncUnshardResult(result.full_params)
@@ -158,7 +160,7 @@ def begin_reduce_grad(
     """Begin a bucket reduce-grad and return a handle for local grad shards."""
     placement = _get_bucket_placement(infos, "reduce-grad")
     prepared = placement.prepare_reduce_grad(tensors, infos, mesh, debug_fqn)
-    if torch.compiler.is_compiling():
+    if is_graph_tracing():
         result = prepared.placement.reduce_prepared_grad(prepared, reduction)
         return SyncReduceGradResult(result.sharded_grads)
 

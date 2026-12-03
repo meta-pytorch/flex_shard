@@ -10,7 +10,7 @@ from .checkpoint import (
     register_optimizer_checkpoint_hook,
     set_state_dict_global_layouts,
 )
-from .flex_shard import flex_shard, relayout_bucket
+from .flex_shard import flex_shard, FlexShardModule, relayout_bucket
 from .param_init import init_from_full
 from .placement_contract import (
     BucketParamStorageLayout,
@@ -36,6 +36,7 @@ __all__ = [
     "BucketParamStorageLayout",
     "BucketSpec",
     "BucketStorageLayout",
+    "FlexShardModule",
     "GlobalLayout",
     "GradientReduction",
     "flex_shard",
