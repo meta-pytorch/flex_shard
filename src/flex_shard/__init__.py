@@ -5,6 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 
 from .flex_shard import (
+    FSDP_PARAM_FQNS_META,
+    FSDP_MESH_AXIS_NAMES_META,
+    FSDP_CALL_ID_META,
     BucketParamStorageLayout,
     BucketSpec,
     BucketStorageLayout,
@@ -35,6 +38,9 @@ from .flex_shard import (
 
 
 __all__ = [
+    "FSDP_PARAM_FQNS_META",
+    "FSDP_MESH_AXIS_NAMES_META",
+    "FSDP_CALL_ID_META",
     "BucketParamStorageLayout",
     "BucketSpec",
     "BucketStorageLayout",

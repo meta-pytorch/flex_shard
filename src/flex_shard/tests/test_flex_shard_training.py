@@ -18,6 +18,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 from torch.distributed.device_mesh import init_device_mesh
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.traceback import preserve_node_meta
 from torch.nn.utils.stateless import _reparametrize_module
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTest, get_devtype
@@ -30,6 +31,9 @@ from torch.utils.checkpoint import (
 )
 
 from .. import (
+    FSDP_PARAM_FQNS_META,
+    FSDP_MESH_AXIS_NAMES_META,
+    FSDP_CALL_ID_META,
     BucketSpec,
     flex_shard,
     MixedPrecisionPolicy,
@@ -1499,16 +1503,32 @@ class TestFlexShardTraining(FSDPTest):
             return gm.forward
 
         compiled_model = torch.compile(model, backend=capture_backend, fullgraph=True)
-        compiled_model(transformer_inputs(args, device=device_type)).sum().backward()
+        inputs = transformer_inputs(args, device=device_type)
+        for _ in range(2):
+            compiled_model(inputs).sum().backward()
         self.assertEqual(1, len(graphs))
         # Collectives live in the fwd_body_*/bwd_body_* subgraphs that
         # autograd_function_apply dispatches to, not at the top level.
         subgraph_targets = set()
+        bucket_param_fqns = {
+            tuple(storage.param_infos) for storage in model.sharded_bucket_storages
+        }
+        call_ids = {
+            "_c10d_functional.all_gather_into_tensor": set(),
+            "_c10d_functional.reduce_scatter_tensor": set(),
+        }
         for _, submodule in graphs[0].named_modules():
             if isinstance(submodule, torch.fx.GraphModule):
-                subgraph_targets.update(
-                    str(node.target) for node in submodule.graph.nodes
-                )
+                for node in submodule.graph.nodes:
+                    target = str(node.target)
+                    subgraph_targets.add(target)
+                    if target in call_ids:
+                        custom = node.meta["custom"]
+                        self.assertIn(custom[FSDP_PARAM_FQNS_META], bucket_param_fqns)
+                        self.assertEqual(custom[FSDP_MESH_AXIS_NAMES_META], ())
+                        self.assertIsInstance(custom[FSDP_CALL_ID_META], int)
+                        call_ids[target].add(custom[FSDP_CALL_ID_META])
+        self.assertEqual(*call_ids.values())
         # Functional collectives keep the comm reorderable by graph passes.
         self.assertIn("_c10d_functional.all_gather_into_tensor", subgraph_targets)
         self.assertIn("_c10d_functional.reduce_scatter_tensor", subgraph_targets)
@@ -1516,7 +1536,9 @@ class TestFlexShardTraining(FSDPTest):
 
     @skip_if_lt_x_gpu(2)
     def test_make_fx_traces_reparameterized_bucket_collectives(self):
-        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        mesh = init_device_mesh(
+            device_type.type, (self.world_size,), mesh_dim_names=("fsdp",)
+        )
         placements = {
             "shard": per_param_placements,
             "shard_grad_dtype_override": per_param_placements,
@@ -1564,10 +1586,15 @@ class TestFlexShardTraining(FSDPTest):
                 def forward_backward(params, x):
                     with _reparametrize_module(model, params):
                         loss = model(x).sum()
+                        if name == "shard":
+                            loss = loss + model(x).sum()
                         grads = torch.autograd.grad(loss, tuple(params.values()))
                     return loss, grads
 
-                with torch.compiler.config.patch(compile_on_one_rank=True):
+                with (
+                    torch.compiler.config.patch(compile_on_one_rank=True),
+                    preserve_node_meta(),
+                ):
                     gm = make_fx(forward_backward, tracing_mode="fake")(params, x)
                 for bucket, cached in zip(buckets, cached_params, strict=True):
                     self.assertIs(bucket.bucket_params, cached)
@@ -1588,7 +1615,19 @@ class TestFlexShardTraining(FSDPTest):
                     launches = [
                         node for node in gm.graph.nodes if node.target == collective
                     ]
-                    self.assertEqual(len(launches), len(buckets))
+                    self.assertEqual(
+                        len(launches), len(buckets) * (2 if name == "shard" else 1)
+                    )
+                    call_ids = []
+                    param_fqns = {
+                        tuple(info.fqn for info in bucket.infos) for bucket in buckets
+                    }
+                    for launch in launches:
+                        custom = launch.meta["custom"]
+                        self.assertIn(custom[FSDP_PARAM_FQNS_META], param_fqns)
+                        self.assertEqual(custom[FSDP_MESH_AXIS_NAMES_META], ("fsdp",))
+                        call_ids.append(custom[FSDP_CALL_ID_META])
+                    self.assertEqual(len(call_ids), len(set(call_ids)))
 
                 # Changed graph inputs must supply the parameters, rather than the
                 # runtime's cached live tensors becoming constants in the graph.
@@ -1617,6 +1656,8 @@ class TestFlexShardTraining(FSDPTest):
                     for fqn, param in params.items():
                         param.copy_(changed_params[fqn])
                 expected_loss = model(x).sum()
+                if name == "shard":
+                    expected_loss = expected_loss + model(x).sum()
                 expected_loss.backward()
                 self.assertEqual(actual_loss, expected_loss, atol=0, rtol=0)
                 for actual_grad, param in zip(
