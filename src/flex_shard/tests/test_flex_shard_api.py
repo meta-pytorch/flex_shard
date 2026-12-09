@@ -186,22 +186,26 @@ class TestFlexShardAPI(TestCase):
             with self.assertRaisesRegex(ValueError, r"\['1\.weight'\]"):
                 shard(with_override, bf16)
 
-    def test_cpu_mesh_is_rejected(self):
+    def test_cpu_mesh_trains(self):
+        # The eager runtime is device-agnostic: on CPU its streams are no-ops.
         with single_rank_cpu_mesh() as mesh:
-            _, model = make_transformer_model()
-
-            with self.assertRaisesRegex(NotImplementedError, "CUDA DeviceMesh"):
-                flex_shard(
-                    model,
-                    buckets=[
-                        BucketSpec(
-                            ["*"],
-                            placement_fn=per_param_placements,
-                            mesh=mesh,
-                            reshard_after_forward=False,
-                        )
-                    ],
-                )
+            args, model = make_transformer_model()
+            flex_shard(
+                model,
+                buckets=[
+                    BucketSpec(
+                        ["*"],
+                        placement_fn=per_param_placements,
+                        mesh=mesh,
+                        reshard_after_forward=False,
+                    )
+                ],
+            )
+            tokens = torch.randint(args.vocab_size, (2, args.max_seq_len))
+            model(tokens).sum().backward()
+            for fqn, param in model.named_parameters():
+                self.assertIsNotNone(param.grad, msg=fqn)
+                self.assertEqual(param.grad.shape, param.shape, msg=fqn)
 
 
 if __name__ == "__main__":

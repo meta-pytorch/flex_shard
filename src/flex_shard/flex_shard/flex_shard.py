@@ -18,13 +18,16 @@ from .bucket_runtime import (
     _in_backward,
     _install_bucket_unshard_hooks,
     _MAX_PENDING_REDUCE_GRADS_ATTR,
+    _USE_SIDE_STREAMS_ATTR,
     GradientReductionHandle,
     ModuleUnshardHandle,
     ParamOwnerRef,
 )
 from .bucket_storage import (
+    _allocate_param_storages,
     _assign_params_to_buckets,
     _fsdp2_param_order,
+    _uses_param_storage,
     BucketParamFQNsByIndex,
     BucketSpec,
     GradientReduceOp,
@@ -94,19 +97,7 @@ class FlexShardModule:
             return
 
         for bucket_storage in bucket_storages:
-            if bucket_storage.byte_storage.device.type == "meta":
-                bucket_storage._byte_storage = torch.empty(
-                    bucket_storage.total_bytes,
-                    dtype=torch.uint8,
-                    device=materialized_device,
-                )
-            elif bucket_storage.byte_storage.device != materialized_device:
-                bucket_storage._byte_storage = torch.empty(
-                    bucket_storage.total_bytes,
-                    dtype=torch.uint8,
-                    device=materialized_device,
-                )
-            bucket_storage.install_sharded_params(bucket_storage.byte_storage.device)
+            bucket_storage.materialize(materialized_device)
 
         # Installed runtime hooks still hold the replaced local-shard params.
         for context in getattr(self, _EAGER_COMM_CONTEXTS_ATTR, {}).values():
@@ -121,7 +112,7 @@ class FlexShardModule:
 
         bucket_storages = getattr(self, _SHARDED_BUCKET_STORAGES_ATTR)
         if any(
-            storage.byte_storage.device.type == "meta" for storage in bucket_storages
+            storage.device.type == "meta" for storage in bucket_storages
         ):
             return
 
@@ -394,6 +385,25 @@ class FlexShardModule:
             for context in contexts.values():
                 context.max_pending_reduce_grads = max_pending_reduce_grads
 
+    def set_use_side_streams(self, enabled: bool = True) -> None:
+        """Set whether buckets communicate on side streams (the default).
+
+        With side streams, unshards and gradient reductions run on their own
+        high-priority streams and overlap compute on the current stream, as
+        FSDP2's do. Without, they run in issue order on the stream that is
+        current when this is called, for devices where a stream switch is not
+        free or where side streams do not overlap. Set it between iterations,
+        with no unshard or gradient reduction in flight.
+        """
+        for module in self.modules():
+            if not isinstance(module, FlexShardModule):
+                continue
+            setattr(module, _USE_SIDE_STREAMS_ATTR, enabled)
+            for device, context in getattr(
+                module, _EAGER_COMM_CONTEXTS_ATTR, {}
+            ).items():
+                context.set_use_side_streams(device, enabled)
+
 
 def flex_shard(
     module: nn.Module,
@@ -518,7 +528,7 @@ def relayout_bucket(
     )
     if index is None:
         raise ValueError("bucket_storage is not one of the module's bucket storages.")
-    device = bucket_storage.byte_storage.device
+    device = bucket_storage.device
     if device.type == "meta":
         raise ValueError(
             "relayout_bucket needs materialized storage; call to_empty() first."
@@ -566,8 +576,11 @@ def relayout_bucket(
     )
     for info in infos:
         param_infos[info.fqn].shared_fqns = info.shared_fqns
+    uses_param_storage = _uses_param_storage(param_infos)
     new_storage = ShardedBucketStorage(
-        torch.empty(total_bytes, dtype=torch.uint8, device=device),
+        None
+        if uses_param_storage
+        else torch.empty(total_bytes, dtype=torch.uint8, device=device),
         param_infos,
         mesh,
         total_bytes,
@@ -579,6 +592,11 @@ def relayout_bucket(
         gradient_divide_factor=bucket_storage.gradient_divide_factor,
         defer_post_backward=bucket_storage._defer_post_backward,
         hook_module_fqns=bucket_storage._hook_module_fqns,
+        param_storages=(
+            _allocate_param_storages(param_infos, device)
+            if uses_param_storage
+            else None
+        ),
     )
     new_storage._requires_gradient_sync = bucket_storage._requires_gradient_sync
     new_storage._reshard_after_backward = bucket_storage._reshard_after_backward

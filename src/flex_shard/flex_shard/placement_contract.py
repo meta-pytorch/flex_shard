@@ -212,6 +212,35 @@ class Placement(ABC):
     #: its gather buffer until its hook takes it.
     refills_persistent_buffers_in_finish: ClassVar[bool] = False
 
+    #: Whether each parameter's local shard is its own tensor rather than a
+    #: view of the bucket's byte storage. The bucket then has no byte storage:
+    #: ``allocate_param_storage`` creates each local shard and
+    #: ``copy_param_to_param_storage`` fills it, and the placement's
+    #: collectives read and write the local shards directly. For devices where
+    #: reinterpreting a flat buffer as a parameter is a relayout.
+    uses_param_storage: ClassVar[bool] = False
+
+    def allocate_param_storage(
+        self, info: ParamInfo, device: torch.device
+    ) -> torch.Tensor:
+        """Allocate one parameter's local shard (``uses_param_storage`` only)."""
+        return torch.empty(info.local_shape, dtype=info.dtype, device=device)
+
+    def copy_param_to_param_storage(
+        self,
+        local: torch.Tensor,
+        info: ParamInfo,
+        param: torch.Tensor,
+        rank: int,
+        world_size: int,
+    ) -> None:
+        """Copy this rank's part of one full parameter into its local shard
+        (``uses_param_storage`` only)."""
+        param_data = param.detach()
+        if param_data.device.type == "meta" or local.numel() == 0:
+            return
+        local.copy_(self.extract_local_shard(param_data, rank, world_size))
+
     def bucket_compatibility_key(self) -> object:
         """Return a key shared by placements that can use one bucket collective."""
         return self

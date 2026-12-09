@@ -16,7 +16,6 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.device_mesh import _get_device_handle
 from torch.fx.traceback import annotate
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from torch.utils._pytree import tree_leaves, tree_map_only
@@ -32,6 +31,7 @@ from .bucket_comm import (
 )
 from .bucket_storage import ParamInfo, ShardedBucketStorage
 from .utils import (
+    _comm_device_handle,
     _get_bucket_storage_debug_fqn,
     _module_path_common_prefix,
     _outside_selective_checkpoint,
@@ -43,6 +43,7 @@ from .utils import (
 
 _EAGER_COMM_CONTEXTS_ATTR = "_flex_shard_eager_comm_contexts"
 _MAX_PENDING_REDUCE_GRADS_ATTR = "_flex_shard_max_pending_reduce_grads"
+_USE_SIDE_STREAMS_ATTR = "_flex_shard_use_side_streams"
 
 FLEX_SHARD_META_ACTION = "flex_shard_action"
 FLEX_SHARD_META_PARAM_FQNS = "flex_shard_param_fqns"
@@ -215,6 +216,17 @@ class ModuleUnshardHandle:
         self._buckets = []
 
 
+def _comm_streams(
+    device_handle: ModuleType, device: torch.device, use_side_streams: bool
+) -> tuple[torch.Stream, torch.Stream, torch.Stream]:
+    """The unshard, reduce-grad and reduce-grad release streams: high-priority
+    side streams, or else all the current stream."""
+    if use_side_streams:
+        return tuple(device_handle.Stream(priority=-1) for _ in range(3))
+    current = device_handle.current_stream(device)
+    return current, current, current
+
+
 @dataclass
 class BucketCommContext:
     """Streams and scheduling state shared by buckets on one root module/device."""
@@ -268,18 +280,34 @@ class BucketCommContext:
                 f"Communication context for device {device} already exists."
             )
 
-        device_handle = _get_device_handle(device.type)
+        device_handle = _comm_device_handle(device.type)
+        unshard, reduce_grad, release = _comm_streams(
+            device_handle, device, getattr(root_module, _USE_SIDE_STREAMS_ATTR, True)
+        )
         context = cls(
             device_handle=device_handle,
-            unshard_stream=device_handle.Stream(priority=-1),
-            reduce_grad_stream=device_handle.Stream(priority=-1),
-            reduce_grad_release_stream=device_handle.Stream(priority=-1),
+            unshard_stream=unshard,
+            reduce_grad_stream=reduce_grad,
+            reduce_grad_release_stream=release,
             max_pending_reduce_grads=getattr(
                 root_module, _MAX_PENDING_REDUCE_GRADS_ATTR
             ),
         )
         contexts[device] = context
         return context
+
+    def set_use_side_streams(self, device: torch.device, enabled: bool) -> None:
+        """See ``FlexShardModule.set_use_side_streams``."""
+        if self.pending_unshards or self.reduce_grad_states:
+            raise RuntimeError(
+                "FlexShard: cannot change streams with unshards or gradient "
+                "reductions in flight."
+            )
+        (
+            self.unshard_stream,
+            self.reduce_grad_stream,
+            self.reduce_grad_release_stream,
+        ) = _comm_streams(self.device_handle, device, enabled)
 
     def next_forward_bucket(self, bucket: BucketRuntime) -> BucketRuntime | None:
         """Return the bucket whose forward followed ``bucket``'s."""
@@ -672,7 +700,7 @@ class BucketRuntime:
                     ),
                 )
             )
-        comm_device = bucket_storage.byte_storage.device
+        comm_device = bucket_storage.device
         if context is None:
             context = BucketCommContext.get(bucket_storage._module, comm_device)
             if context is None:
@@ -1783,8 +1811,8 @@ def _install_bucket_unshard_hooks(
     for bucket_storage in bucket_storages:
         if not bucket_storage._param_infos:
             raise AssertionError("Expected FlexShard bucket storage to own parameters.")
-        if bucket_storage.byte_storage.device.type != "cuda":
-            raise AssertionError("Expected FlexShard bucket storage to be on CUDA.")
+        if bucket_storage.device.type == "meta":
+            raise AssertionError("Expected FlexShard bucket storage to be materialized.")
 
         bucket_runtime = BucketRuntime.from_bucket_storage(bucket_storage)
         # A bucket whose patterns name modules hooks those (BucketSpec.patterns).

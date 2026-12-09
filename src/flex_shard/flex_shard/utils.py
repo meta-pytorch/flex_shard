@@ -255,11 +255,41 @@ def _validate_flex_shard_mesh(mesh: DeviceMesh) -> None:
         raise ValueError(
             f"flex_shard requires a 1D DeviceMesh, but got {mesh.ndim}D mesh"
         )
-    if mesh.device_type != "cuda":
-        raise NotImplementedError(
-            "FlexShard runtime requires a CUDA DeviceMesh. CPU bucket runtime "
-            "is not supported; CPU offload will be added separately."
+    if mesh.device_type == "meta":
+        raise NotImplementedError("FlexShard runtime requires a non-meta DeviceMesh.")
+
+
+class _AcceleratorDeviceHandle:
+    """The stream and event API the eager runtime uses, through the public
+    ``torch.accelerator`` / ``torch.Stream`` / ``torch.Event`` APIs, for
+    devices whose own module keeps its stream functions internal (e.g. TPU)."""
+
+    @staticmethod
+    def current_stream(device: torch.device | None = None) -> torch.Stream:
+        return torch.accelerator.current_stream(device)
+
+    @staticmethod
+    def stream(stream: torch.Stream) -> torch.Stream:
+        # A torch.Stream is a context manager that makes it current.
+        return stream
+
+    @staticmethod
+    def Stream(priority: int = 0) -> torch.Stream:  # noqa: N802
+        return torch.Stream(
+            device=torch.accelerator.current_accelerator(), priority=priority
         )
+
+    @staticmethod
+    def Event(**kwargs) -> torch.Event:  # noqa: N802
+        return torch.Event(**kwargs)
+
+
+def _comm_device_handle(device_type: str):
+    """The device handle the eager runtime orders its streams with: the
+    device module for CUDA and CPU, else the public accelerator API."""
+    if device_type in ("cuda", "cpu"):
+        return _get_device_handle(device_type)
+    return _AcceleratorDeviceHandle()
 
 
 def _get_device_from_mesh(mesh: DeviceMesh) -> torch.device:

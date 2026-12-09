@@ -12,11 +12,10 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-from torch.distributed.device_mesh import _get_device_handle
 from torch.fx.traceback import annotate
 
 from .placement_contract import PlacementPreparedUnshard, PlacementUnshardResult
-from .utils import is_graph_tracing
+from .utils import _comm_device_handle, is_graph_tracing
 
 
 FLEX_SHARD_META_PHASE = "flex_shard_phase"
@@ -122,7 +121,7 @@ def begin_bucket_unshard(
         return SyncUnshardResult(result.full_params)
 
     device = tensors[0].device
-    device_handle = _get_device_handle(device.type)
+    device_handle = _comm_device_handle(device.type)
     copy_in_done = device_handle.Event()
     copy_in_done.record(device_handle.current_stream(device))
     with device_handle.stream(unshard_stream):
@@ -170,7 +169,7 @@ def begin_reduce_grad(
         return SyncReduceGradResult(result.sharded_grads)
 
     device = prepared.buffers[0].device
-    device_handle = _get_device_handle(device.type)
+    device_handle = _comm_device_handle(device.type)
     copy_in_stream = device_handle.current_stream(device)
     copy_in_done = device_handle.Event()
     copy_in_done.record(copy_in_stream)
@@ -427,7 +426,7 @@ class StreamHandoff:
         device_handle: ModuleType | None = None,
     ) -> None:
         if device_handle is None:
-            device_handle = _get_device_handle(tensors[0].device.type)
+            device_handle = _comm_device_handle(tensors[0].device.type)
         self._tensors = tensors
         self._allocation_streams = allocation_streams
         self._device_handle = device_handle

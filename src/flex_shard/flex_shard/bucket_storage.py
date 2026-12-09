@@ -345,12 +345,14 @@ class ParamInfo:
 
 class ShardedBucketStorage:
     """
-    Manages a byte buffer that backs one bucket of sharded parameters.
+    Manages the storage that backs one bucket of sharded parameters.
 
     All parameters in a bucket storage must share a dtype and placement-compatible
     local layout. Each placement owns its parameter's local storage layout and
     exposed tensor view; ShardedBucketStorage only places those layouts
-    sequentially in one byte buffer.
+    sequentially in one byte buffer. A placement with
+    ``Placement.uses_param_storage`` instead keeps each parameter's local shard
+    as its own tensor, in ``param_storages``, and the bucket has no byte buffer.
 
     Communication is delegated to the bucket runtime's forward hooks; this
     bucket storage object owns the byte buffer and metadata.
@@ -358,7 +360,7 @@ class ShardedBucketStorage:
 
     def __init__(
         self,
-        byte_storage: torch.Tensor,
+        byte_storage: torch.Tensor | None,
         param_infos: dict[str, ParamInfo],
         mesh: DeviceMesh,
         total_bytes: int,
@@ -371,10 +373,18 @@ class ShardedBucketStorage:
         defer_post_backward: bool = False,
         hook_module_fqns: list[str] | None = None,
         fsdp2_compatible: bool = False,
+        param_storages: dict[str, torch.Tensor] | None = None,
     ) -> None:
-        if byte_storage.dtype != torch.uint8:
+        if (byte_storage is None) == (param_storages is None):
+            raise ValueError(
+                "Expected exactly one of byte_storage and param_storages."
+            )
+        if byte_storage is not None and byte_storage.dtype != torch.uint8:
             raise ValueError(f"Expected uint8 storage, got {byte_storage.dtype}")
+        if param_storages is not None and set(param_storages) != set(param_infos):
+            raise ValueError("Expected one param storage per parameter.")
         self._byte_storage = byte_storage
+        self._param_storages = param_storages
         self._param_infos = param_infos
         self._mesh = mesh
         self._total_bytes = total_bytes
@@ -419,7 +429,17 @@ class ShardedBucketStorage:
         for fqn, other_fqns in (shared_names or {}).items():
             if fqn in param_infos:
                 param_infos[fqn].shared_fqns = tuple(other_fqns)
-        if bucket_spec.offload_policy is not None:
+        uses_param_storage = _uses_param_storage(param_infos)
+        byte_storage: torch.Tensor | None = None
+        param_storages: dict[str, torch.Tensor] | None = None
+        if uses_param_storage:
+            if bucket_spec.offload_policy is not None:
+                raise NotImplementedError(
+                    "CPU offload does not support per-parameter storage."
+                )
+            param_storages = _allocate_param_storages(param_infos, device)
+            expected_param_device = torch.device(device)
+        elif bucket_spec.offload_policy is not None:
             byte_storage = torch.empty(
                 total_bytes,
                 dtype=torch.uint8,
@@ -445,6 +465,7 @@ class ShardedBucketStorage:
             defer_post_backward=bucket_spec.defer_post_backward,
             hook_module_fqns=_hook_module_fqns(module, bucket_spec.patterns),
             fsdp2_compatible=bucket_spec.fsdp2_compatible,
+            param_storages=param_storages,
         )
         bucket_storage.copy_params_from(named_params)
         bucket_storage.install_sharded_params(expected_param_device)
@@ -702,6 +723,11 @@ class ShardedBucketStorage:
 
         for fqn, param in named_params:
             info = self._param_infos[fqn]
+            if self._param_storages is not None:
+                info.placement.copy_param_to_param_storage(
+                    self._param_storages[fqn], info, param, my_rank, world_size
+                )
+                continue
             info.placement.copy_param_to_storage(
                 self._byte_storage,
                 info,
@@ -716,10 +742,7 @@ class ShardedBucketStorage:
     ) -> None:
         """Replace original module parameters with local storage views."""
         for fqn, info in self._param_infos.items():
-            typed_view = info.placement.make_local_storage_view(
-                self._byte_storage,
-                info,
-            )
+            typed_view = self.get_local_view(fqn)
             new_param = nn.Parameter(typed_view, requires_grad=info.requires_grad)
             if info.has_explicit_grad_dtype:
                 new_param.grad_dtype = info.grad_dtype_override
@@ -742,12 +765,44 @@ class ShardedBucketStorage:
     @property
     def byte_storage(self) -> torch.Tensor:
         """The underlying unified byte storage tensor (sharded)."""
+        if self._byte_storage is None:
+            raise RuntimeError(
+                "This bucket keeps per-parameter storage and has no byte storage."
+            )
         return self._byte_storage
 
     @property
     def flat_storage(self) -> torch.Tensor:
         """Alias for byte_storage for backwards compatibility."""
-        return self._byte_storage
+        return self.byte_storage
+
+    @property
+    def uses_param_storage(self) -> bool:
+        """Whether each parameter's local shard is its own tensor
+        (``Placement.uses_param_storage``) rather than a byte-storage view."""
+        return self._param_storages is not None
+
+    @property
+    def device(self) -> torch.device:
+        """The device of this bucket's sharded storage."""
+        if self._param_storages is not None:
+            return next(iter(self._param_storages.values())).device
+        return self._byte_storage.device
+
+    def materialize(self, device: torch.device) -> None:
+        """Allocate this bucket's storage on ``device`` if it is on another
+        device (e.g. meta), and install local shards backed by it. The values
+        are uninitialized."""
+        if self.device != device:
+            if self._param_storages is not None:
+                self._param_storages = _allocate_param_storages(
+                    self._param_infos, device
+                )
+            else:
+                self._byte_storage = torch.empty(
+                    self._total_bytes, dtype=torch.uint8, device=device
+                )
+        self.install_sharded_params(self.device)
 
     @property
     def total_bytes(self) -> int:
@@ -757,7 +812,7 @@ class ShardedBucketStorage:
     @property
     def numel(self) -> int:
         """Total number of bytes (for compatibility, returns byte count)."""
-        return self._byte_storage.numel()
+        return self._total_bytes
 
     @property
     def param_infos(self) -> dict[str, ParamInfo]:
@@ -919,7 +974,7 @@ class ShardedBucketStorage:
         its storage is materialized."""
         from .bucket_runtime import BucketCommContext
 
-        context = BucketCommContext.get(self._module, self.byte_storage.device)
+        context = BucketCommContext.get(self._module, self.device)
         if context is None:
             raise RuntimeError(
                 "FlexShard: the bucket has no runtime until its storage is "
@@ -965,8 +1020,30 @@ class ShardedBucketStorage:
 
     def get_local_view(self, fqn: str) -> torch.Tensor:
         """Get the local tensor view for a parameter by FQN (from sharded storage)."""
+        if self._param_storages is not None:
+            return self._param_storages[fqn]
         info = self._param_infos[fqn]
         return info.placement.make_local_storage_view(self._byte_storage, info)
+
+
+def _uses_param_storage(param_infos: dict[str, ParamInfo]) -> bool:
+    """Whether a bucket's placements keep per-parameter storage; all or none."""
+    flags = {info.placement.uses_param_storage for info in param_infos.values()}
+    if len(flags) > 1:
+        raise ValueError(
+            "A bucket cannot mix placements with and without per-parameter "
+            "storage (Placement.uses_param_storage)."
+        )
+    return flags == {True}
+
+
+def _allocate_param_storages(
+    param_infos: dict[str, ParamInfo], device: torch.device | str
+) -> dict[str, torch.Tensor]:
+    return {
+        fqn: info.placement.allocate_param_storage(info, torch.device(device))
+        for fqn, info in param_infos.items()
+    }
 
 
 def _check_prefetch_buckets(
