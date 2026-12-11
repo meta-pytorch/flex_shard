@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import cast, TYPE_CHECKING
 
@@ -47,7 +48,7 @@ from .utils import (
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
 
-    from .bucket_runtime import BucketRuntime
+    from .bucket_runtime import BucketCommContext, BucketRuntime
     from .placement_contract import Placement
 
 
@@ -60,18 +61,40 @@ __all__ = [
 
 _SHARDED_BUCKET_STORAGES_ATTR = "_sharded_bucket_storages"
 _EAGER_HOOKS_INSTALLED_ATTR = "_flex_shard_eager_hooks_installed"
+_FLEX_SHARD_ROOT_ATTR = "_flex_shard_root"
+_OWN_BUCKET_INDICES_ATTR = "_flex_shard_own_bucket_indices"
+# One FlexShardModule class per module class, as fully_shard keeps one FSDP
+# class per module class, so e.g. all transformer blocks share one class.
+_FLEX_SHARD_MODULE_CLASSES: dict[type[nn.Module], type[nn.Module]] = {}
 
 
 class FlexShardModule:
-    """Mixin added to modules after flex_shard()."""
+    """Mixin flex_shard() adds to the module it shards, the root, and to each
+    module a bucket's hooks sit on (``ShardedBucketStorage.hook_modules``), as
+    ``fully_shard`` makes each module it shards an ``FSDPModule``.
+
+    As an ``FSDPModule``'s methods act on its group, a FlexShardModule's act on
+    its own buckets, those whose hooks sit on it, so code that drives FSDP2
+    through a module runs unchanged: with ``BucketSpec(["norm", "lm_head"],
+    ...)``, ``model.lm_head.set_manual_reshard(True)`` keeps the bucket of the
+    norm and the output projection gathered, e.g. for torchtitan's chunked
+    loss, which holds only ``lm_head``. ``unshard()`` and ``reshard()`` are
+    not recursive; the setters with ``recurse=True``, the default, also act on
+    the buckets of its FlexShardModule submodules, so the root's cover every
+    bucket. ``finalize_backward``, ``set_manual_backward_finalization``,
+    ``set_max_pending_reduce_grads``, ``bucket_storage_of`` and
+    ``finish_deferred_backward`` act on the whole ``flex_shard`` call from any
+    of them.
+    """
 
     @property
     def sharded_bucket_storages(self) -> list[ShardedBucketStorage]:
-        """All bucket storage objects, one per non-empty BucketSpec, in order.
+        """On the root, every bucket storage of the ``flex_shard`` call, one per
+        non-empty BucketSpec, in order; empty on other FlexShardModules.
 
         Each takes per-bucket settings, e.g. ``set_requires_gradient_sync``.
         """
-        return getattr(self, _SHARDED_BUCKET_STORAGES_ATTR)
+        return getattr(self, _SHARDED_BUCKET_STORAGES_ATTR, [])
 
     def to_empty(self, *, device, recurse: bool = True):
         """Materialize FlexShard bucket storage when meta modules are initialized."""
@@ -129,20 +152,21 @@ class FlexShardModule:
         setattr(self, _EAGER_HOOKS_INSTALLED_ATTR, True)
 
     def reshard(self) -> None:
-        """Reshard every unsharded bucket, like FSDP2's ``FSDPModule.reshard()``.
-
-        Buckets with ``reshard_after_forward=False`` stay unsharded after a
-        forward until its backward; call this when that backward will not run.
-        Until then, ``module.parameters()`` returns their unsharded params, so
-        zero grads through the optimizer rather than ``module.zero_grad()``.
-        Grads accumulated without sync are kept.
+        """Reshard this module's buckets, like FSDP2's ``FSDPModule.reshard()``
+        (``ShardedBucketStorage.reshard``). Not recursive: as with FSDP2, call
+        it on each FlexShardModule to reshard every bucket, e.g. after a
+        forward without reshard-after-forward that no backward follows. Until
+        then, ``module.parameters()`` returns their unsharded params, so zero
+        grads through the optimizer rather than ``module.zero_grad()``. Grads
+        accumulated without sync are kept.
         """
-        for context in getattr(self, _EAGER_COMM_CONTEXTS_ATTR, {}).values():
-            context.reset()
+        for _, bucket in self._own_buckets():
+            bucket.bucket_storage.reshard()
 
     def set_manual_backward_finalization(self, enabled: bool) -> None:
         """Set whether the caller finalizes backward, like FSDP2's
-        ``set_manual_backward_finalization``.
+        ``set_manual_backward_finalization``, for the whole ``flex_shard``
+        call.
 
         When enabled, a backward does not finish FlexShard's work at its end;
         call :meth:`finalize_backward` after the step's last backward. Until
@@ -153,14 +177,14 @@ class FlexShardModule:
             raise RuntimeError(
                 "FlexShard: set_manual_backward_finalization() cannot run in backward."
             )
-        for context in getattr(self, _EAGER_COMM_CONTEXTS_ATTR, {}).values():
+        for context in self._contexts():
             context.manual_backward_finalization = enabled
 
     def finalize_backward(
         self, *, async_op: bool = False
     ) -> GradientReductionHandle | None:
         """Finish backward on the calling thread, like FSDP2's
-        ``finalize_backward``.
+        ``finalize_backward``, for the whole ``flex_shard`` call.
 
         Reduce-scatters, if gradient sync is on, the grads that backwards
         without sync accumulated, finishes buckets a backward left unsharded,
@@ -172,7 +196,7 @@ class FlexShardModule:
         ``wait()`` before using the grads or running the next forward. Eager
         only.
         """
-        contexts = list(getattr(self, _EAGER_COMM_CONTEXTS_ATTR, {}).values())
+        contexts = self._contexts()
         for context in contexts:
             context.start_finalize_backward()
         handle = GradientReductionHandle(contexts)
@@ -182,8 +206,9 @@ class FlexShardModule:
         return None
 
     def unshard(self, *, async_op: bool = False) -> ModuleUnshardHandle | None:
-        """Unshard every bucket and keep it unsharded, like FSDP2's
-        ``FSDPModule.unshard()``.
+        """Unshard this module's buckets and keep them unsharded, like FSDP2's
+        ``FSDPModule.unshard()``. Not recursive: as with FSDP2, a schedule
+        calls it on each FlexShardModule whose buckets it gathers.
 
         For callers that run submodules' computation directly, bypassing the
         forward hooks that gather buckets, e.g. Megatron-LM's EP overlap
@@ -203,14 +228,13 @@ class FlexShardModule:
         all-gathers without it.
         """
         started = []
-        for context in getattr(self, _EAGER_COMM_CONTEXTS_ATTR, {}).values():
+        for context, bucket in self._own_buckets():
             context.check_outside_backward("unshard")
-            for bucket in context.buckets:
-                if not async_op or bucket.is_unsharded:
-                    bucket.unshard(on_current_stream=True)
-                else:
-                    context.prefetch(bucket, explicit=True, on_current_stream=True)
-                    started.append((context, bucket))
+            if not async_op or bucket.is_unsharded:
+                bucket.unshard(on_current_stream=True)
+            else:
+                context.prefetch(bucket, explicit=True, on_current_stream=True)
+                started.append((context, bucket))
         return ModuleUnshardHandle(started) if async_op else None
 
     def finish_deferred_backward(self, param: nn.Parameter) -> None:
@@ -223,8 +247,9 @@ class FlexShardModule:
         syncing backward. Call it once the late grads exist, e.g. after
         TransformerEngine's ``backward_dw()``, inside that backward or before
         ``finalize_backward``. ``param`` is the local shard or, while the
-        bucket is unsharded, the unsharded param. Calls after the bucket is
-        finished do nothing, so a hook per param may call it. Eager only.
+        bucket is unsharded, the unsharded param, of any bucket of the
+        ``flex_shard`` call. Calls after the bucket is finished do nothing, so
+        a hook per param may call it. Eager only.
         """
         bucket = self._bucket_holding(param)
         if not bucket.bucket_storage._defer_post_backward:
@@ -237,13 +262,13 @@ class FlexShardModule:
 
     def bucket_storage_of(self, param: nn.Parameter) -> ShardedBucketStorage:
         """The bucket storage that holds ``param``, the local shard or, while
-        its bucket is unsharded, the unsharded param. It takes per-bucket
-        calls, e.g. ``unshard()``, like the ``fully_shard`` group of an FSDP2
-        module."""
+        its bucket is unsharded, the unsharded param, of any bucket of the
+        ``flex_shard`` call. It takes per-bucket calls, e.g. ``unshard()``,
+        like the ``fully_shard`` group of an FSDP2 module."""
         return self._bucket_holding(param).bucket_storage
 
     def _bucket_holding(self, param: nn.Parameter) -> BucketRuntime:
-        for context in getattr(self, _EAGER_COMM_CONTEXTS_ATTR, {}).values():
+        for context in self._contexts():
             for bucket in context.buckets:
                 if any(
                     p is param
@@ -252,12 +277,40 @@ class FlexShardModule:
                     return bucket
         raise ValueError("FlexShard: param is not in this module's buckets.")
 
+    def _root(self) -> FlexShardModule:
+        root = getattr(self, _FLEX_SHARD_ROOT_ATTR)()
+        if root is None:
+            raise RuntimeError(
+                "FlexShard: the module flex_shard() sharded no longer exists."
+            )
+        return root
+
+    def _contexts(self) -> list[BucketCommContext]:
+        return list(getattr(self._root(), _EAGER_COMM_CONTEXTS_ATTR, {}).values())
+
     def _bucket_storages(self, recurse: bool) -> list[ShardedBucketStorage]:
+        """This module's buckets and, with ``recurse``, those of its
+        FlexShardModule submodules, in ``sharded_bucket_storages`` order."""
+        # Positions in the root's storages, which relayout_bucket updates in
+        # place, rather than the storages themselves.
         modules = self.modules() if recurse else [self]
-        return [
-            bucket_storage
+        indices = {
+            index
             for module in modules
-            for bucket_storage in getattr(module, _SHARDED_BUCKET_STORAGES_ATTR, [])
+            if isinstance(module, FlexShardModule)
+            for index in getattr(module, _OWN_BUCKET_INDICES_ATTR)
+        }
+        storages = self._root().sharded_bucket_storages
+        return [storages[index] for index in sorted(indices)]
+
+    def _own_buckets(self) -> list[tuple[BucketCommContext, BucketRuntime]]:
+        """This module's buckets' runtimes, once its storage is materialized."""
+        own = self._bucket_storages(recurse=False)
+        return [
+            (context, bucket)
+            for context in self._contexts()
+            for bucket in context.buckets
+            if any(bucket.bucket_storage is storage for storage in own)
         ]
 
     def set_gradient_reduce_op(
@@ -304,8 +357,8 @@ class FlexShardModule:
         Eager only: torch.compile raises ``NotImplementedError``.
 
         To set one bucket, e.g. to keep reduce-scattering expert buckets whose
-        full gradients are large, call ``set_requires_gradient_sync`` on its
-        entry in ``sharded_bucket_storages``.
+        full gradients are large, call it with ``recurse=False`` on its module,
+        or ``set_requires_gradient_sync`` on its storage.
         """
         for bucket_storage in self._bucket_storages(recurse):
             bucket_storage.set_requires_gradient_sync(requires_gradient_sync)
@@ -333,6 +386,14 @@ class FlexShardModule:
         for bucket_storage in self._bucket_storages(recurse):
             bucket_storage.set_separate_reduce_scatter_group(enable, reduce_meshes)
 
+    def set_reshard_after_forward(
+        self, reshard_after_forward: bool, recurse: bool = True
+    ) -> None:
+        """Set whether this module's buckets reshard after forward, like
+        FSDP2's (``ShardedBucketStorage.set_reshard_after_forward``)."""
+        for bucket_storage in self._bucket_storages(recurse):
+            bucket_storage.set_reshard_after_forward(reshard_after_forward)
+
     def set_reshard_after_backward(
         self,
         reshard_after_backward: bool,
@@ -354,13 +415,28 @@ class FlexShardModule:
         for bucket_storage in self._bucket_storages(recurse):
             bucket_storage.set_reshard_after_backward(reshard_after_backward)
 
-    def set_max_pending_reduce_grads(
-        self,
-        max_pending_reduce_grads: int = 1,
-        *,
-        recurse: bool = True,
-    ) -> None:
-        """Set retained reduce-grad results; 0 keeps all until post-backward.
+    def set_manual_reshard(self, enabled: bool) -> None:
+        """Keep this module's buckets gathered until ``reshard()``, like
+        FSDP2's (``ShardedBucketStorage.set_manual_reshard``). Not recursive."""
+        for bucket_storage in self._bucket_storages(recurse=False):
+            bucket_storage.set_manual_reshard(enabled)
+
+    def set_defer_gradient_reduction(self, enabled: bool) -> None:
+        """Keep this module's buckets' grads instead of reduce-scattering them,
+        like FSDP2's (``ShardedBucketStorage.set_defer_gradient_reduction``).
+        Not recursive."""
+        for bucket_storage in self._bucket_storages(recurse=False):
+            bucket_storage.set_defer_gradient_reduction(enabled)
+
+    def set_partial_backward(self, enabled: bool) -> None:
+        """Scope backwards to this module's buckets, like FSDP2's
+        (``ShardedBucketStorage.set_partial_backward``). Not recursive."""
+        for bucket_storage in self._bucket_storages(recurse=False):
+            bucket_storage.set_partial_backward(enabled)
+
+    def set_max_pending_reduce_grads(self, max_pending_reduce_grads: int = 1) -> None:
+        """Set retained reduce-grad results for the whole ``flex_shard`` call;
+        0 keeps all until post-backward.
 
         The default of 1 matches FSDP2, which waits for the previous
         reduce-scatter before packing the next bucket's gradients, so at most
@@ -378,21 +454,9 @@ class FlexShardModule:
                 "max_pending_reduce_grads must be non-negative, "
                 f"got {max_pending_reduce_grads}."
             )
-
-        modules = self.modules() if recurse else [self]
-        for module in modules:
-            if not isinstance(module, FlexShardModule):
-                continue
-            setattr(
-                module,
-                _MAX_PENDING_REDUCE_GRADS_ATTR,
-                max_pending_reduce_grads,
-            )
-            contexts = getattr(module, _EAGER_COMM_CONTEXTS_ATTR, None)
-            if contexts is None:
-                continue
-            for context in contexts.values():
-                context.max_pending_reduce_grads = max_pending_reduce_grads
+        setattr(self._root(), _MAX_PENDING_REDUCE_GRADS_ATTR, max_pending_reduce_grads)
+        for context in self._contexts():
+            context.max_pending_reduce_grads = max_pending_reduce_grads
 
 
 def flex_shard(
@@ -675,13 +739,28 @@ def _attach_flex_shard_module_state(
     module: nn.Module,
     bucket_storages: list[ShardedBucketStorage],
 ) -> FlexShardModule:
-    """Attach FlexShard ownership state and mixin accessors to a module."""
+    """Attach FlexShard ownership state to the root, and make it and each
+    module a bucket's hooks sit on FlexShardModules of their buckets."""
     setattr(module, _SHARDED_BUCKET_STORAGES_ATTR, bucket_storages)
     setattr(module, _EAGER_HOOKS_INSTALLED_ATTR, False)
-
-    cls = type(module)
-    if not issubclass(cls, FlexShardModule):
-        module.__class__ = type(cls.__name__, (FlexShardModule, cls), {})
+    own_bucket_indices: dict[nn.Module, list[int]] = {module: []}
+    for index, bucket_storage in enumerate(bucket_storages):
+        for hook_module in bucket_storage.hook_modules():
+            indices = own_bucket_indices.setdefault(hook_module, [])
+            if index not in indices:
+                indices.append(index)
+    # Weak, so the modules don't keep the root alive by themselves.
+    root_ref = weakref.ref(module)
+    for owner, indices in own_bucket_indices.items():
+        setattr(owner, _FLEX_SHARD_ROOT_ATTR, root_ref)
+        setattr(owner, _OWN_BUCKET_INDICES_ATTR, tuple(indices))
+        cls = type(owner)
+        if not issubclass(cls, FlexShardModule):
+            if cls not in _FLEX_SHARD_MODULE_CLASSES:
+                _FLEX_SHARD_MODULE_CLASSES[cls] = type(
+                    cls.__name__, (FlexShardModule, cls), {}
+                )
+            owner.__class__ = _FLEX_SHARD_MODULE_CLASSES[cls]
     return cast(FlexShardModule, module)
 
 

@@ -82,7 +82,7 @@ class TestRelayoutBucket(FSDPTest):
                     mp_policy=mp_policy,
                 ),
                 BucketSpec(
-                    ["2.*", "3.*"],
+                    ["2", "3"],
                     placement_fn=(
                         make_bucketed_owned_full_param_placement_fn()
                         if owners_first
@@ -99,11 +99,13 @@ class TestRelayoutBucket(FSDPTest):
         model, full_params = self._model(mesh, mp_policy, owners_first=not relayout)
         if relayout:
             storage = model.sharded_bucket_storages[1]
+            self.assertEqual(model[2]._bucket_storages(recurse=False), [storage])
             new_storage = relayout_bucket(
                 model, storage, make_bucketed_owned_full_param_placement_fn()
             )
             self.assertIs(model.sharded_bucket_storages[1], new_storage)
             self.assertIsNot(new_storage, storage)
+            self.assertEqual(model[2]._bucket_storages(recurse=False), [new_storage])
         placements = {
             fqn: type(info.placement).__name__
             for storage in model.sharded_bucket_storages

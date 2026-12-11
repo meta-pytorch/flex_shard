@@ -282,24 +282,17 @@ def _train(
     return history
 
 
-def _set_head_requires_gradient_sync(head, requires_gradient_sync: bool) -> None:
-    if isinstance(head, FSDPModule):
-        head.set_requires_gradient_sync(requires_gradient_sync, recurse=False)
-    else:
-        head.set_requires_gradient_sync(requires_gradient_sync)
-
-
 def _head_reshard_settings(head) -> tuple[bool, bool]:
     if isinstance(head, FSDPModule):
         # FSDPModule has setters for these but no getters.
         (group,) = head._get_fsdp_state()._fsdp_param_groups
         return group._reshard_after_forward, group.reshard_after_backward
-    return head.reshard_after_forward, head.reshard_after_backward
+    storage = head.bucket_storage_of(head.weight)
+    return storage.reshard_after_forward, storage.reshard_after_backward
 
 
 def _chunked_loss(
     model: _Decoder,
-    head,
     tokens: torch.Tensor,
     targets: torch.Tensor,
     *,
@@ -307,10 +300,11 @@ def _chunked_loss(
 ) -> torch.Tensor:
     """Forward and backward as torchtitan's ChunkedLossWrapper runs them.
 
-    ``head`` is lm_head's fully_shard group or its bucket's storage. It stays
-    unsharded across the chunks, without gradient sync until the last one,
-    and gets its reshard settings back after them; the gradients of the
-    hidden states then go through the model in one backward. With
+    lm_head takes the same calls for its fully_shard group and, as a
+    FlexShardModule, for its bucket. It stays unsharded across the
+    chunks, without gradient sync until the last one, and gets its reshard
+    settings back after them; the gradients of the hidden states then go
+    through the model in one backward. With
     ``overrides``, the bucket's ``set_manual_reshard``,
     ``set_defer_gradient_reduction`` and ``set_partial_backward``, as
     torchtitan's ChunkedLossWrapper sets FSDP2's (pytorch/torchtitan#5946),
@@ -318,6 +312,7 @@ def _chunked_loss(
     until the last chunk's backward reduce-scatters lm_head's grads as the
     setters do; it then stays unsharded for the norm's backward.
     """
+    head = model.lm_head
     hidden = model(tokens)
     if overrides:
         head.set_manual_reshard(True)
@@ -327,7 +322,7 @@ def _chunked_loss(
         reshard_after_forward, reshard_after_backward = _head_reshard_settings(head)
         head.set_reshard_after_forward(False)
         head.set_reshard_after_backward(False)
-        _set_head_requires_gradient_sync(head, False)
+        head.set_requires_gradient_sync(False, recurse=False)
     head.unshard()
     chunks = [
         chunk.detach().requires_grad_() for chunk in hidden.chunk(_NUM_LOSS_CHUNKS)
@@ -339,7 +334,7 @@ def _chunked_loss(
         if idx == _NUM_LOSS_CHUNKS - 1:
             if overrides:
                 head.set_defer_gradient_reduction(False)
-            _set_head_requires_gradient_sync(head, True)
+            head.set_requires_gradient_sync(True, recurse=False)
         chunk_loss = (
             F.cross_entropy(model.lm_head(chunk).float(), target, reduction="sum")
             / _BATCH
@@ -370,11 +365,6 @@ def _train_chunked_loss(
     the last also keeps the parameters unsharded after backward, as
     torchtitan's gradient accumulation does."""
     model.skip_lm_head = True
-    head = (
-        model.lm_head
-        if isinstance(model.lm_head, FSDPModule)
-        else model.bucket_storage_of(model.lm_head.weight)
-    )
     optim = torch.optim.AdamW(model.parameters(), lr=1e-2, foreach=True)
     history: list[dict[str, object]] = []
     for step in range(steps):
@@ -391,9 +381,7 @@ def _train_chunked_loss(
                 torch.randint(_VOCAB, (_BATCH,), generator=generator).to(device_type)
                 for _ in range(2)
             )
-            losses.append(
-                _chunked_loss(model, head, tokens, targets, overrides=overrides)
-            )
+            losses.append(_chunked_loss(model, tokens, targets, overrides=overrides))
         grads = {
             fqn: None if param.grad is None else _local(param.grad).detach().clone()
             for fqn, param in model.named_parameters()
