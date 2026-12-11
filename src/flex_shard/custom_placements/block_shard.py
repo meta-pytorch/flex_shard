@@ -37,6 +37,7 @@ from .utils import (
     foreach_copy_,
     pack_tensors_into_flat_buffer_with_scratch,
     reduce_scatter_grads,
+    view_outside_inference_mode,
 )
 
 if TYPE_CHECKING:
@@ -514,7 +515,7 @@ class BlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
-        recv_buf = torch.empty(
+        recv_buf = prepared.empty_output(
             state.layout.padded_segment_numel,
             dtype=send_buf.dtype,
             device=send_buf.device,
@@ -558,6 +559,9 @@ class BucketedBlockShard(Placement):
         infos: list[ParamInfo]
         pg: Any
         debug_fqn: str | None
+        # Whether the send buffer is the local bucket storage itself, with no
+        # cast or padding copy.
+        send_buf_is_local_storage: bool = False
 
     @dataclass(frozen=True)
     class _ReduceGradState:
@@ -944,7 +948,7 @@ class BucketedBlockShard(Placement):
                 "BucketedBlockShard requires one unsharded dtype per bucket."
             )
         with _record_copy_in_if_eager():
-            send_buf = self._make_local_bucket_view(tensors, infos)
+            local_bucket = send_buf = self._make_local_bucket_view(tensors, infos)
             copy_in_scratch: list[torch.Tensor] = []
             if send_buf.dtype != dtype:
                 send_buf, copy_in_scratch = pack_tensors_into_flat_buffer_with_scratch(
@@ -964,6 +968,7 @@ class BucketedBlockShard(Placement):
                 infos=infos,
                 pg=mesh.get_group(),
                 debug_fqn=debug_fqn,
+                send_buf_is_local_storage=send_buf is local_bucket,
             ),
         )
 
@@ -978,15 +983,27 @@ class BucketedBlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
+        world_size = dist.get_world_size(state.pg)
         if prepared.persistent_buffers is not None:
             # A refill gathers straight into the persistent bucket.
             gathered_bucket = prepared.persistent_buffers[0]
+        elif (
+            prepared.persistent and world_size == 1 and state.send_buf_is_local_storage
+        ):
+            # On one rank the local bucket is the whole bucket: the full params
+            # view it in place, with no all-gather and no second copy (see
+            # PlacementUnshardResult.persistent_buffers).
+            prepared.buffers.insert(1, view_outside_inference_mode(send_buf))
+            return None
         else:
-            gathered_bucket = send_buf.new_empty(
-                self._bucket_layout(state.infos[0]).global_numel
+            # The first unshard gathers into what becomes the persistent
+            # bucket, from the pool of the stream that keeps it.
+            gathered_bucket = prepared.empty_output(
+                self._bucket_layout(state.infos[0]).global_numel,
+                dtype=send_buf.dtype,
+                device=send_buf.device,
             )
             prepared.buffers.insert(1, gathered_bucket)
-        world_size = dist.get_world_size(state.pg)
         # Each rank sends its padded range, so the output is that many padded
         # segments: the bucket itself unless some range is padded.
         output = gathered_bucket
@@ -1028,16 +1045,10 @@ class BucketedBlockShard(Placement):
                 full_params=[],
                 persistent_buffers=list(prepared.persistent_buffers),
             )
-        gathered_bucket = prepared.buffers[1]
-        if prepared.persistent:
-            # The first unshard: the gathered bucket comes from the unshard
-            # stream, and persistent storage lives on the current stream, so
-            # copy into it. Refills gather into it.
-            bucket = torch.empty_like(gathered_bucket)
-            with _record_copy_out_if_eager():
-                bucket.copy_(gathered_bucket)
-        else:
-            bucket = gathered_bucket
+        # The first unshard gathered into the bucket, which a persistent
+        # unshard keeps (run allocated it on the stream that keeps it), and
+        # refills gather into.
+        bucket = prepared.buffers[1]
         full_params: list[torch.Tensor] = []
         for info in prepared.placement_state.infos:
             param_offset = self._param_layout(info).param_offset
@@ -1356,7 +1367,7 @@ class BucketedBlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
-        recv_buf = torch.empty(
+        recv_buf = prepared.empty_output(
             state.padded_segment_numel,
             dtype=send_buf.dtype,
             device=send_buf.device,

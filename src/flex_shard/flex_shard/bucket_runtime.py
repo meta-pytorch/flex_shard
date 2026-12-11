@@ -27,10 +27,12 @@ from .bucket_comm import (
     begin_explicit_bucket_unshard,
     begin_bucket_unshard,
     begin_reduce_grad,
+    InPlaceUnshardResult,
     ReduceGradHandle,
     UnshardHandle,
 )
 from .bucket_storage import ParamInfo, ShardedBucketStorage
+from .placement_contract import allocate_on_stream
 from .utils import (
     _get_bucket_storage_debug_fqn,
     _module_path_common_prefix,
@@ -720,6 +722,10 @@ class BucketRuntime:
     unsharded_params: list[nn.Parameter] | None = field(default=None, repr=False)
     persistent_buffers: list[torch.Tensor] = field(default_factory=list, repr=False)
     persistent_buffer_nbytes: list[int] = field(default_factory=list)
+    # Whether the persistent buffers are the local shards' own storage (see
+    # PlacementUnshardResult.persistent_buffers), e.g. on a 1-rank mesh: the
+    # bucket then keeps them across reshards and runs no unshard.
+    full_params_view_local_shards: bool = False
     # With BucketSpec.fsdp2_compatible: bucket_params indices in FSDP2's
     # reduce-scatter order, grouped by sharded grad dtype. Set at the first
     # syncing backward, as FSDP2 caches it at lazy init.
@@ -782,8 +788,15 @@ class BucketRuntime:
         """Re-read the local-shard params after their module slots changed.
 
         ``to_empty()`` re-installs them; FSDP2 re-reads them the same way in
-        ``reset_sharded_param()``.
+        ``reset_sharded_param()``. Full params that viewed the old local shards
+        are dropped, to be created again from the new ones at the next unshard.
         """
+        if self.full_params_view_local_shards:
+            assert not self.is_unsharded
+            self.unsharded_params = None
+            self.persistent_buffers = []
+            self.persistent_buffer_nbytes = []
+            self.full_params_view_local_shards = False
         self.bucket_params = [
             replace(
                 bucket_param,
@@ -855,7 +868,12 @@ class BucketRuntime:
         ``finish_unshard`` allocates the storage right before, as FSDP2
         allocates its unsharded parameters at copy-out; otherwise this does,
         before the unshard stream waits on it.
+
+        A bucket whose full params view its local shards in place has nothing
+        to unshard once they exist.
         """
+        if self.full_params_view_local_shards and not is_graph_tracing():
+            return InPlaceUnshardResult(self.persistent_buffers)
         if local_shards is None:
             local_shards = self._local_shards(use_autograd=False)
         persistent_buffers = None
@@ -910,6 +928,7 @@ class BucketRuntime:
                 reduce_grad_stream,
                 debug_fqn=self.debug_fqn,
             )
+            grad_stream = self.context.device_handle.current_stream(grads[0].device)
             with self.context.device_handle.stream(reduce_grad_stream):
                 with _record_function_if_eager(
                     "FlexShard::reduce_grad_accumulate",
@@ -920,6 +939,7 @@ class BucketRuntime:
                         _accumulate_sharded_grads(
                             sharded_params,
                             sharded_grads,
+                            grad_stream,
                         ),
                         reduce_grad_stream,
                     )
@@ -1029,6 +1049,18 @@ class BucketRuntime:
             persistent_buffer.untyped_storage().size()
             for persistent_buffer in persistent_buffers
         ]
+        local_storages = {
+            _storage_ptr(param) for param in self.sharded_params if param.numel()
+        }
+        views_local_shards = [
+            _storage_ptr(buffer) in local_storages for buffer in persistent_buffers
+        ]
+        if any(views_local_shards) and not all(views_local_shards):
+            raise AssertionError(
+                f"Placement {self.infos[0].placement!r} returned persistent "
+                "buffers of which only some view the local shards."
+            )
+        self.full_params_view_local_shards = all(views_local_shards)
 
     def _sync_requires_grad(self) -> None:
         """Follow the local shards' ``requires_grad``, as FSDP2 does per unshard."""
@@ -1053,7 +1085,10 @@ class BucketRuntime:
 
     def _alloc_persistent_storage(self) -> None:
         """Re-allocate the storage behind the unsharded params for a refill,
-        on the current stream, outside inference mode."""
+        on the current stream, outside inference mode. Local shards the full
+        params view in place always have theirs."""
+        if self.full_params_view_local_shards:
+            return
         with torch.inference_mode(False):
             for persistent_buffer, nbytes in zip(
                 self.persistent_buffers, self.persistent_buffer_nbytes, strict=True
@@ -1065,8 +1100,11 @@ class BucketRuntime:
 
         Consumers of the storage were queued on this stream, which also
         allocated it (a refill's unshard stream writes it only after waiting on
-        this stream), so the caching allocator orders the reuse.
+        this stream), so the caching allocator orders the reuse. Local shards
+        the full params view in place keep theirs.
         """
+        if self.full_params_view_local_shards:
+            return
         for persistent_buffer in self.persistent_buffers:
             _free_storage(persistent_buffer)
 
@@ -1871,22 +1909,42 @@ def _promote_reduce_dtype_over_grads(
 def _match_param_grad_layout(
     grad: torch.Tensor,
     param: nn.Parameter,
+    grad_stream: torch.Stream,
 ) -> torch.Tensor:
-    """Return a grad tensor suitable for assignment to ``param.grad``."""
+    """Return a grad tensor suitable for assignment to ``param.grad``. A cast or
+    stride copy on the grad's device is allocated on ``grad_stream``, the
+    stream that uses the grads (``allocate_on_stream``); a copy to another
+    device (CPU offload) is not."""
     dtype = param.grad_dtype or grad.dtype
-    if grad.dtype != dtype or grad.device != param.device:
+    on_grad_device = grad.device == param.device
+    if not on_grad_device:
         grad = grad.to(device=param.device, dtype=dtype)
+    elif grad.dtype != dtype:
+        source = grad
+        grad = allocate_on_stream(
+            grad_stream,
+            param.device,
+            lambda: torch.empty_like(source, dtype=dtype),
+        ).copy_(source)
     if grad.layout != param.layout:
         raise RuntimeError(
             "FlexShard reduced gradient layout does not match the local "
             f"parameter layout: grad={grad.layout}, param={param.layout}"
         )
     if grad.layout == torch.strided and grad.stride() != param.stride():
-        aligned = torch.empty_strided(
-            tuple(param.shape),
-            tuple(param.stride()),
-            dtype=dtype,
-            device=param.device,
+
+        def empty_aligned() -> torch.Tensor:
+            return torch.empty_strided(
+                tuple(param.shape),
+                tuple(param.stride()),
+                dtype=dtype,
+                device=param.device,
+            )
+
+        aligned = (
+            allocate_on_stream(grad_stream, param.device, empty_aligned)
+            if on_grad_device
+            else empty_aligned()
         )
         aligned.copy_(grad)
         grad = aligned
@@ -1896,15 +1954,22 @@ def _match_param_grad_layout(
 def _accumulate_sharded_grads(
     sharded_params: list[nn.Parameter],
     sharded_grads: list[torch.Tensor],
+    grad_stream: torch.Stream,
 ) -> list[torch.Tensor]:
-    """Cast sharded grads to param grad dtype/layout and accumulate into .grad."""
+    """Cast sharded grads to param grad dtype/layout and accumulate into .grad.
+
+    Returns what the reduce-grad handle holds until its release: the new
+    grads, and the existing grads that the adds, on the reduce-grad stream,
+    write, which an earlier reduction allocated on ``grad_stream``.
+    """
     stored_grads: list[torch.Tensor] = []
     for param, grad in zip(sharded_params, sharded_grads, strict=True):
-        grad = _match_param_grad_layout(grad, param)
+        grad = _match_param_grad_layout(grad, param, grad_stream)
         stored_grads.append(grad)
         if param.grad is None:
             param.grad = grad
         else:
+            stored_grads.append(param.grad)
             param.grad += grad
     return stored_grads
 

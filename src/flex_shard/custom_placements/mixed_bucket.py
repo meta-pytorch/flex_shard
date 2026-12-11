@@ -53,7 +53,12 @@ from .owner_rows_transport import (
     OwnerRowsTransportPlan,
 )
 from .shard import Shard
-from .utils import foreach_copy_, reduce_scatter_grads, reduce_scatter_grads_uneven
+from .utils import (
+    foreach_copy_,
+    reduce_scatter_grads,
+    reduce_scatter_grads_uneven,
+    view_outside_inference_mode,
+)
 
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
@@ -133,6 +138,8 @@ class _OwnerRowsUnshardState:
     pg: Any
     debug_fqn: str | None
     transport: _OwnerRowsGather | None = None
+    # Whether this rank's send row is its local storage itself, not a copy.
+    send_is_local_storage: bool = False
 
 
 @dataclass(frozen=True)
@@ -830,6 +837,7 @@ class MixedBucketPlacement(Placement):
             send = torch.empty(0, dtype=dtype, device=device)
         else:
             send = _owner_row_view(owned, row_numels[rank], dtype)
+        send_is_local_storage = send is not None and gather is None
         if send is None:
             # The params are not in such storage (e.g. they are in another
             # dtype, or this rank owns none): copy them in.
@@ -869,6 +877,7 @@ class MixedBucketPlacement(Placement):
                 pg=mesh.get_group(),
                 debug_fqn=debug_fqn,
                 transport=gather,
+                send_is_local_storage=send_is_local_storage,
             ),
         )
 
@@ -882,11 +891,24 @@ class MixedBucketPlacement(Placement):
         if prepared.persistent_buffers is not None:
             # A refill gathers straight into the persistent rows.
             gathered = prepared.persistent_buffers[0]
+        elif (
+            prepared.persistent
+            and state.world_size == 1
+            and state.send_is_local_storage
+        ):
+            # On one rank this rank's row is every row: the full params view
+            # its local storage in place, as for BucketedBlockShard.
+            prepared.buffers.insert(1, view_outside_inference_mode(prepared.buffers[0]))
+            return None
         else:
-            gathered = prepared.buffers[0].new_empty(
+            # The first unshard gathers into what become the persistent rows,
+            # from the pool of the stream that keeps them.
+            gathered = prepared.empty_output(
                 sum(state.row_numels)
                 if state.transport is None
-                else state.transport.plan.gathered_numel
+                else state.transport.plan.gathered_numel,
+                dtype=prepared.buffers[0].dtype,
+                device=prepared.buffers[0].device,
             )
             prepared.buffers.insert(1, gathered)
         if state.transport is not None:
@@ -941,16 +963,9 @@ class MixedBucketPlacement(Placement):
                 full_params=[],
                 persistent_buffers=list(prepared.persistent_buffers),
             )
-        gathered = prepared.buffers[1]
-        if prepared.persistent:
-            # The first unshard, as for BucketedBlockShard: the gathered rows
-            # come from the unshard stream, and persistent storage lives on the
-            # current stream, so copy into it. Refills gather into it.
-            rows = torch.empty_like(gathered)
-            with _record_copy_out_if_eager():
-                rows.copy_(gathered)
-        else:
-            rows = gathered
+        # As for BucketedBlockShard, the first unshard gathered into the rows,
+        # which a persistent unshard keeps, and refills gather into.
+        rows = prepared.buffers[1]
         row_starts = _row_starts(state.row_numels)
         full_params: list[torch.Tensor | None] = [None] * sum(
             len(group.indices) for group in state.groups
@@ -1294,7 +1309,7 @@ class MixedBucketPlacement(Placement):
             )
         state = prepared.placement_state
         send = prepared.buffers[0]
-        recv = torch.empty(
+        recv = prepared.empty_output(
             state.row_numel,
             dtype=send.dtype if state.transport is None else state.transport.recv_dtype,
             device=send.device,
