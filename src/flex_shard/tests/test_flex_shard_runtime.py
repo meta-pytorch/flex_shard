@@ -19,7 +19,13 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 from torch.testing._internal.common_utils import run_tests, TestCase
 
-from .. import BucketSpec, flex_shard, is_flex_shard_param, MixedPrecisionPolicy
+from .. import (
+    BucketSpec,
+    flex_shard,
+    get_bucket_storage,
+    is_flex_shard_param,
+    MixedPrecisionPolicy,
+)
 from ..custom_placements.block_shard import (
     BucketedBlockShard,
     make_bucketed_block_placement_fn,
@@ -238,6 +244,10 @@ def _chunked_loss_with_overrides(
         head_storage.set_manual_reshard(False)
 
     if head_storage is not None:
+        # ChunkedLossWrapper holds only the head, so it finds the bucket from
+        # the head's weight, here after the forward: unsharded, or a local
+        # shard with reshard after forward, or the embedding's tied weight.
+        assert get_bucket_storage(model.head.weight) is head_storage
         head_storage.set_manual_reshard(True)
         if run_backward:
             head_storage.set_defer_gradient_reduction(True)
@@ -806,7 +816,8 @@ class TestFlexShardEagerRuntime(TestCase):
     def test_bucket_unshard_reshard(self):
         # A bucket storage takes FSDPModule's unshard(), reshard() and
         # set_reshard_after_forward() for its group, and bucket_storage_of()
-        # finds it from its local shard or unsharded param.
+        # and, without the root, get_bucket_storage() find it from its local
+        # shard or unsharded param.
         with single_rank_cuda_mesh() as mesh:
             model = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 8))
             flex_shard(
@@ -817,14 +828,18 @@ class TestFlexShardEagerRuntime(TestCase):
             first_bucket, second_bucket = _buckets(model)
             local_shard = model[2].weight
             self.assertIs(model.bucket_storage_of(local_shard), second)
+            self.assertIs(get_bucket_storage(local_shard), second)
+            self.assertIs(get_bucket_storage(model[0].weight), first)
             with self.assertRaisesRegex(ValueError, "not in this module's buckets"):
                 model.bucket_storage_of(nn.Parameter(torch.zeros(1)))
+            self.assertIsNone(get_bucket_storage(nn.Parameter(torch.zeros(1))))
 
             second.unshard()
             self.assertTrue(second_bucket.is_unsharded)
             self.assertFalse(first_bucket.is_unsharded)
             self.assertIsNot(model[2].weight, local_shard)
             self.assertIs(model.bucket_storage_of(model[2].weight), second)
+            self.assertIs(get_bucket_storage(model[2].weight), second)
             second.reshard()
             self.assertFalse(second_bucket.is_unsharded)
             self.assertIs(model[2].weight, local_shard)

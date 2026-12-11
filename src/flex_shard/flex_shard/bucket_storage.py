@@ -23,7 +23,7 @@ from .placement_contract import (
     GradientReduceOp,
     GradientReduction,
 )
-from .sharded_param import set_sharding_info
+from .sharded_param import set_bucket_storage, set_sharding_info
 from .utils import _get_single_placement, _set_param_on_module
 
 if TYPE_CHECKING:
@@ -739,6 +739,7 @@ class ShardedBucketStorage:
                 mesh=self._mesh,
                 outer_layout=info.outer_layout,
             )
+            set_bucket_storage(new_param, self)
             for name in (fqn, *info.shared_fqns):
                 _set_param_on_module(self._module, name, new_param)
 

@@ -31,6 +31,7 @@ from .bucket_comm import (
     UnshardHandle,
 )
 from .bucket_storage import ParamInfo, ShardedBucketStorage
+from .sharded_param import set_bucket_storage
 from .utils import (
     _get_bucket_storage_debug_fqn,
     _module_path_common_prefix,
@@ -1022,6 +1023,7 @@ class BucketRuntime:
             # Like FSDP2's unsharded_param.grad_dtype: autograd casts each
             # incoming grad before accumulating multiple uses.
             unsharded_param.grad_dtype = bucket_param.param_info.unsharded_grad_dtype
+            set_bucket_storage(unsharded_param, self.bucket_storage)
             unsharded_params.append(unsharded_param)
         self.unsharded_params = unsharded_params
         self.persistent_buffers = list(persistent_buffers)
