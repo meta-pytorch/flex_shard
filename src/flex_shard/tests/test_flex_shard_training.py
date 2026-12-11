@@ -1841,6 +1841,85 @@ class TestFlexShardTraining(FSDPTest):
                         torch.testing.assert_close(loss, reference_loss)
 
     @skip_if_lt_x_gpu(2)
+    def test_syncing_backward_keeps_unsharded_storage_without_reshard_after_backward(
+        self,
+    ):
+        # A syncing backward swaps the local shards back in, since the optimizer
+        # step changes them. Without reshard-after-backward it keeps the
+        # unsharded params' storage, which the next unshard refills in place at
+        # the same address; with it, the storage is freed. Either way, gradient
+        # accumulation over two microbatches matches an unsharded model.
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        patterns = ("0.*", "2.*")
+        for reshard_after_backward in (False, True):
+            with self.subTest(reshard_after_backward=reshard_after_backward):
+                torch.manual_seed(0)
+                model = torch.nn.Sequential(
+                    torch.nn.Linear(8, 8), torch.nn.ReLU(), torch.nn.Linear(8, 8)
+                ).to(device_type)
+                reference = copy.deepcopy(model)
+                flex_shard(
+                    model,
+                    buckets=[
+                        BucketSpec(
+                            [pattern],
+                            placement_fn=per_param_placements,
+                            mesh=mesh,
+                            reshard_after_forward=False,
+                        )
+                        for pattern in patterns
+                    ],
+                )
+                model.set_reshard_after_backward(reshard_after_backward)
+                buckets = [
+                    bucket
+                    for context in model._flex_shard_eager_comm_contexts.values()
+                    for bucket in context.buckets
+                ]
+                optim = torch.optim.SGD(model.parameters(), lr=0.1)
+                reference_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
+                x = torch.randn(4, 8, device=device_type)
+                kept_storages = None
+                for _ in range(3):
+                    model.set_requires_gradient_sync(False)
+                    model(x).sum().backward()
+                    if kept_storages is not None:
+                        self.assertEqual(
+                            [
+                                buffer.untyped_storage().data_ptr()
+                                for bucket in buckets
+                                for buffer in bucket.persistent_buffers
+                            ],
+                            kept_storages,
+                        )
+                    model.set_requires_gradient_sync(True)
+                    loss = model(x).sum()
+                    loss.backward()
+                    self.assertFalse(any(bucket.is_unsharded for bucket in buckets))
+                    buffers = [
+                        buffer
+                        for bucket in buckets
+                        for buffer in bucket.persistent_buffers
+                    ]
+                    self.assertTrue(buffers)
+                    self.assertEqual(
+                        [buffer.untyped_storage().size() > 0 for buffer in buffers],
+                        [not reshard_after_backward] * len(buffers),
+                    )
+                    if not reshard_after_backward:
+                        kept_storages = [
+                            buffer.untyped_storage().data_ptr() for buffer in buffers
+                        ]
+                    optim.step()
+                    optim.zero_grad()
+                    reference(x).sum().backward()
+                    reference_loss = reference(x).sum()
+                    reference_loss.backward()
+                    reference_optim.step()
+                    reference_optim.zero_grad()
+                    torch.testing.assert_close(loss, reference_loss)
+
+    @skip_if_lt_x_gpu(2)
     def test_shard_all_gathers_in_place(self):
         # With a narrower unsharded dtype, Shard casts the local shard straight
         # into its chunk of the gather buffer and all-gathers in place, as
@@ -2427,7 +2506,7 @@ class TestFlexShardTraining(FSDPTest):
                 runtime = bucket_runtime.BucketRuntime
                 at_reshard = []
 
-                def record_reshard(bucket, reshard=runtime.reshard):
+                def record_reshard(bucket, reshard=runtime.reshard, **kwargs):
                     at_reshard.append(
                         [
                             p.grad.dtype
@@ -2435,7 +2514,7 @@ class TestFlexShardTraining(FSDPTest):
                             if p.grad is not None
                         ]
                     )
-                    reshard(bucket)
+                    reshard(bucket, **kwargs)
 
                 with mock.patch.object(
                     runtime, "reshard", autospec=True, side_effect=record_reshard

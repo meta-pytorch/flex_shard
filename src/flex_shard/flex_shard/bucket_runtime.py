@@ -668,7 +668,8 @@ class BucketRuntime:
     ``module.parameters()`` see it in forward and backward. Reshard swaps the
     local shard back and frees the placement's persistent buffers backing the
     unsharded params with ``untyped_storage().resize_(0)``; later unshards
-    re-allocate and refill them in place. Grads accumulate into the unsharded
+    re-allocate and refill them in place. A syncing backward without
+    reshard-after-backward keeps the buffers for that refill. Grads accumulate into the unsharded
     params through autograd and are reduce-scattered into the local shards once
     the hooked module's backward is done (its input grads are ready, as in
     FSDP2), or at the end of backward.
@@ -1077,10 +1078,13 @@ class BucketRuntime:
             for owner in (bucket_param.param_owner, *bucket_param.shared_owners):
                 owner.module._parameters[owner.param_name] = param
 
-    def reshard(self) -> None:
-        """Swap the local shards back in and free the persistent storage."""
+    def reshard(self, *, keep_unsharded_storage: bool = False) -> None:
+        """Swap the local shards back in and free the persistent storage, or,
+        with ``keep_unsharded_storage``, keep it for the next unshard to refill
+        in place (until then, the unsharded params hold stale values)."""
         self._swap_in_params(self.sharded_params)
-        self.free_persistent_storage()
+        if not keep_unsharded_storage:
+            self.free_persistent_storage()
         self.is_unsharded = False
 
     def _alloc_persistent_storage(self) -> None:
@@ -1122,11 +1126,11 @@ class BucketRuntime:
         storage = self.bucket_storage
         return storage._requires_gradient_sync and not storage._defer_gradient_reduction
 
-    def _reshard_unless_manual(self) -> None:
+    def _reshard_unless_manual(self, *, keep_unsharded_storage: bool = False) -> None:
         """Reshard as the bucket's settings ask, unless
         ``set_manual_reshard(True)`` keeps it gathered."""
         if not self.bucket_storage._manual_reshard:
-            self.reshard()
+            self.reshard(keep_unsharded_storage=keep_unsharded_storage)
 
     def needs_finish(self) -> bool:
         """Whether backwards left this bucket to finish: unsharded without a
@@ -1363,7 +1367,15 @@ class BucketRuntime:
             sharded_params.append(bucket_param.sharded_param)
         self._run_post_reduce_hook()
         if reshard and self.is_unsharded:
-            self._reshard_unless_manual()
+            # The optimizer step changes the local shards, so swap them back in.
+            # Without reshard_after_backward, keep the unsharded storage, which
+            # that setting spends to skip communication, for the next unshard to
+            # refill in place: allocated again in the next forward, it would land
+            # among that forward's activations, and the caching allocator would
+            # keep the holes they leave reserved.
+            self._reshard_unless_manual(
+                keep_unsharded_storage=not self.bucket_storage._reshard_after_backward
+            )
         if not grads:
             return
         # Promote over the real grads before the zeros exist, so zeros never
