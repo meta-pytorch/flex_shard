@@ -1233,8 +1233,8 @@ class TestFlexShardEagerRuntime(TestCase):
         # of set_partial_backward, and a forward after a backward in the scope
         # that no full backward followed. Each error leaves FlexShard's state
         # undefined, so each needs its own model.
-        x = torch.randn(6, 8, device="cuda")
         with single_rank_cuda_mesh() as mesh:
+            x = torch.randn(6, 8, device="cuda")
             model, _, _, head_bucket = self._head_model(mesh)
             storage = head_bucket.bucket_storage
             for setter in (
@@ -1254,6 +1254,7 @@ class TestFlexShardEagerRuntime(TestCase):
             ):
                 model(x).sum().backward()
         with single_rank_cuda_mesh() as mesh:
+            x = torch.randn(6, 8, device="cuda")
             model, _, _, head_bucket = self._head_model(mesh)
             model.skip_head = True
             hidden = model(x)
@@ -1262,6 +1263,7 @@ class TestFlexShardEagerRuntime(TestCase):
             with self.assertRaisesRegex(RuntimeError, "outside the scope"):
                 model.head(hidden).sum().backward()
         with single_rank_cuda_mesh() as mesh:
+            x = torch.randn(6, 8, device="cuda")
             model, _, _, head_bucket = self._head_model(mesh)
             model.requires_grad_(False)
             model.head.requires_grad_(True)
