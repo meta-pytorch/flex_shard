@@ -248,6 +248,11 @@ class BucketCommContext:
     # See FlexShardModule.set_manual_backward_finalization and finalize_backward.
     manual_backward_finalization: bool = False
     pending_finalization: GradientReductionHandle | None = None
+    # Whether the root module's forward is running, so a call of a module of a
+    # bucket of several modules is part of it rather than a call on its own
+    # (see BucketRuntime._completes_standalone_call). Tracked only for such
+    # buckets.
+    root_forward_running: bool = False
 
     @classmethod
     def get(
@@ -364,6 +369,38 @@ class BucketCommContext:
                 f"FlexShard: wait on the finalize_backward() handle before {method}()."
             )
 
+    def in_partial_backward(self) -> bool:
+        """Whether a bucket's ``set_partial_backward(True)`` is active."""
+        return any(bucket.in_partial_backward for bucket in self.buckets)
+
+    def check_in_backward_scope(self, bucket: BucketRuntime) -> None:
+        """Raise if a backward under ``set_partial_backward(True)`` reached
+        ``bucket`` outside the scope, as FSDP2 raises."""
+        if not bucket.in_partial_backward and self.in_partial_backward():
+            raise RuntimeError(
+                "FlexShard: a backward under set_partial_backward(True) reached "
+                f"bucket {bucket.debug_fqn}, outside the scope; detach the inputs "
+                "of the scoped buckets' modules."
+            )
+
+    def check_no_active_overrides(self, caller: str) -> None:
+        """Raise if ``set_partial_backward``, ``set_defer_gradient_reduction``
+        or ``set_manual_reshard`` is active, before ``caller`` finishes the
+        step's backward, as FSDP2's backward finalization raises: the grads
+        they keep would miss the optimizer step."""
+        for bucket in self.buckets:
+            storage = bucket.bucket_storage
+            for setter, enabled in (
+                ("set_partial_backward", bucket.in_partial_backward),
+                ("set_defer_gradient_reduction", storage._defer_gradient_reduction),
+                ("set_manual_reshard", storage._manual_reshard),
+            ):
+                if enabled:
+                    raise RuntimeError(
+                        f"FlexShard: {caller} cannot run while {setter}(True) is "
+                        f"active on bucket {bucket.debug_fqn}; disable it first."
+                    )
+
     def release_pending_unshard(self, bucket: BucketRuntime) -> None:
         """Release ``bucket``'s prefetched unshard, if any."""
         kept = []
@@ -429,7 +466,8 @@ class BucketCommContext:
         queues its final callback only from a pre-backward hook. A backward
         that only ran post-backward triggers, e.g. of a module called on its
         own on chunks of an output, so leaves the other buckets' forward to a
-        later backward. With manual backward finalization, or outside a
+        later backward. Under ``set_partial_backward(True)``, only the scoped
+        buckets are finished. With manual backward finalization, or outside a
         backward (``finalize_backward``), nothing is queued.
         """
         if self.manual_backward_finalization or not _in_backward():
@@ -443,6 +481,10 @@ class BucketCommContext:
             with dist._spmd_no_typecheck():
                 finish = self.finish_at_backward_end
                 if finish:
+                    if not self.in_partial_backward():
+                        self.check_no_active_overrides(
+                            "automatic backward finalization"
+                        )
                     self.finish_buckets()
                 self.wait_and_clear_reduce_grad_states(debug_fqn=None)
                 if finish:
@@ -464,17 +506,21 @@ class BucketCommContext:
         A bucket that defers its post-backward must be finished before a
         syncing backward that ran its module's backward ends, since its late
         grads may not exist yet; outside backward (``finalize_backward``), they
-        do."""
+        do. Under ``set_partial_backward(True)``, it finishes only the scoped
+        buckets, as FSDP2's final callback then finalizes only the scope."""
         buckets = (
             reversed(sorted(self.buckets, key=lambda bucket: bucket.module_position))
             if reverse_module_order
             else self.buckets
         )
+        scoped = self.in_partial_backward()
         for bucket in buckets:
+            if scoped and not bucket.in_partial_backward:
+                continue
             if bucket.needs_finish():
                 if (
                     bucket.bucket_storage._defer_post_backward
-                    and bucket.bucket_storage._requires_gradient_sync
+                    and bucket.syncs_grads
                     and bucket.input_triggers_run
                     and _in_backward()
                 ):
@@ -497,6 +543,7 @@ class BucketCommContext:
         if _in_backward():
             raise RuntimeError("FlexShard: finalize_backward() cannot run in backward.")
         self.check_no_raised_backward()
+        self.check_no_active_overrides("finalize_backward()")
         # In reverse module order, as FSDP2's finalize_backward, like backward:
         # a block's routed experts reduce before its dense bucket, whose smaller
         # buffers then reuse the memory they freed.
@@ -637,9 +684,8 @@ class BucketRuntime:
     module_position: int = 0
     modules_to_run: set[nn.Module] = field(default_factory=set, repr=False)
     group_pass: GroupForwardPass | None = None
-    # Inside FlexShardModule.standalone_calls(): calls of the bucket's modules
-    # only unshard, so their backwards leave it to finish_standalone_calls.
-    in_standalone_scope: bool = False
+    # See ShardedBucketStorage.set_partial_backward.
+    in_partial_backward: bool = False
     # Whether a backward without gradient sync finished this bucket since its
     # last reduce-scatter, so the next syncing backward reduces it even if it
     # does not use the bucket. Unlike grad presence, the same on every rank.
@@ -1007,13 +1053,24 @@ class BucketRuntime:
         self.modules_to_run.clear()
         self.group_pass = None
 
+    @property
+    def syncs_grads(self) -> bool:
+        """Whether a post-backward reduce-scatters the grads: with gradient
+        sync on and their reduction not deferred."""
+        storage = self.bucket_storage
+        return storage._requires_gradient_sync and not storage._defer_gradient_reduction
+
+    def _reshard_unless_manual(self) -> None:
+        """Reshard as the bucket's settings ask, unless
+        ``set_manual_reshard(True)`` keeps it gathered."""
+        if not self.bucket_storage._manual_reshard:
+            self.reshard()
+
     def needs_finish(self) -> bool:
         """Whether backwards left this bucket to finish: still unsharded (no
         post-backward trigger fired) or, with gradient sync on, holding grads
         that backwards without sync accumulated since its last reduce-scatter."""
-        return self.is_unsharded or (
-            self.needs_sync and self.bucket_storage._requires_gradient_sync
-        )
+        return self.is_unsharded or (self.needs_sync and self.syncs_grads)
 
     @_outside_selective_checkpoint
     def pre_backward_hook(self, grad_outputs: Any) -> None:
@@ -1031,13 +1088,14 @@ class BucketRuntime:
         ones, so it reduce-scatters the kept grads alone and this backward's
         in a second reduce-scatter.
         """
+        self.context.check_in_backward_scope(self)
         with dist._spmd_no_typecheck():
             self.context.queue_post_backward_callback(finish=True)
             self.unshard()
             if (
                 self.backward_calls > 1
                 and self.needs_sync
-                and self.bucket_storage._requires_gradient_sync
+                and self.syncs_grads
                 and not self.bucket_storage._defer_post_backward
             ):
                 self._post_backward(reshard=False)
@@ -1067,18 +1125,24 @@ class BucketRuntime:
 
     def _prefetch(self, *, forward: bool) -> None:
         """Prefetch this bucket's explicit list, if it has one, else the next
-        bucket in the learned order."""
+        bucket in the learned order. Under ``set_partial_backward(True)``, only
+        scoped buckets are prefetched."""
+        context = self.context
+        scoped = context.in_partial_backward()
         storage = self.bucket_storage
         targets = storage._forward_prefetch if forward else storage._backward_prefetch
         if targets is None:
-            self.context.prefetch(
-                self.context.next_forward_bucket(self)
+            target = (
+                context.next_forward_bucket(self)
                 if forward
-                else self.context.next_backward_bucket(self)
+                else context.next_backward_bucket(self)
             )
+            if not scoped or (target is not None and target.in_partial_backward):
+                context.prefetch(target)
             return
-        for target in targets:
-            self.context.prefetch(self.context.bucket_runtime(target), explicit=True)
+        for target in map(context.bucket_runtime, targets):
+            if not scoped or target.in_partial_backward:
+                context.prefetch(target, explicit=True)
 
     def _set_unsharded_grad_dtypes(self, *, defer_upcast: bool) -> None:
         """Defer or restore the upcast of grads accumulating in a wider dtype.
@@ -1117,10 +1181,7 @@ class BucketRuntime:
                 # As FSDP2: a backward without sync that starts the grad keeps
                 # the upcast, so that a param used more than once accumulates
                 # its uses in the wider dtype.
-                if (
-                    param.grad is not None
-                    or self.bucket_storage._requires_gradient_sync
-                ):
+                if param.grad is not None or self.syncs_grads:
                     param.grad_dtype = None
                 continue
             grad = param.grad
@@ -1169,55 +1230,14 @@ class BucketRuntime:
 
         Such a call has no pre-backward hook and no other call to wait for, so
         as in FSDP2's partial group backward, it reduces right away, or keeps
-        the grads without gradient sync, and the next call starts a new pass.
+        the grads without gradient sync or with their reduction deferred, and
+        the next call starts a new pass.
         """
         if self.group_pass is forward_pass:
             self.group_pass = None
         if self.bucket_storage._defer_post_backward:
             return
         self.post_backward()
-
-    def standalone_call_unshard(self) -> None:
-        """Pre-forward of a call inside ``FlexShardModule.standalone_calls()``:
-        the params, and nothing else. No forward pass, post-backward trigger,
-        prefetch or forward-order entry, so the call's backward accumulates
-        grads on the unsharded params and leaves this and every other bucket
-        alone."""
-        self._check_forward_allowed()
-        self.unshard()
-
-    def finish_standalone_calls(self, *, grad_enabled: bool) -> None:
-        """Finish the bucket at the end of ``FlexShardModule.standalone_calls()``,
-        according to what follows. ``grad_enabled`` is the grad mode the
-        calls ran in."""
-        if self.context.manual_backward_finalization:
-            # finalize_backward finishes it, as after any backward.
-            return
-        if not grad_enabled:
-            # Eval: no backward reaches these params.
-            self.reshard()
-            return
-        if self.backward_calls:
-            # A forward of the bucket still awaits its backward, e.g. the norm
-            # sharing the output projection's bucket under a chunked loss, so
-            # keep the params for it. Its trigger, or the end of that backward,
-            # reduces its grads.
-            # TODO(pytorch/torchtitan#5946): delete this reduce-scatter once
-            # FSDP2 also leaves the output projection's grads to the group's
-            # backward, which then reduce-scatters them with its own, once.
-            # Until then it reduce-scatters the calls' grads alone, as FSDP2
-            # does at the last chunk, so the two match. Grads kept from
-            # backwards without sync are already left to the group's backward,
-            # as torchtitan's fsdp_partial_backwards leaves them.
-            if self.bucket_storage._requires_gradient_sync and not self.needs_sync:
-                self._post_backward(reshard=False)
-            if self.bucket_storage._reshard_after_forward:
-                self.reshard()
-            return
-        # No backward follows, e.g. a frozen decoder under a trainable output
-        # projection, and the calls queued no end-of-backward callback.
-        self.post_backward()
-        self.context.wait_and_clear_reduce_grad_states(debug_fqn=None)
 
     def post_backward(self) -> None:
         """Reduce-scatter this backward's grads into the shards and reshard.
@@ -1228,24 +1248,25 @@ class BucketRuntime:
         ``BucketSpec.fsdp2_compatible``, only the params that got a grad join,
         in FSDP2's order, as FSDP2's reduce-scatter does.
 
-        Without gradient sync, the grads stay on the unsharded params for later
-        backwards to accumulate into, and the params stay unsharded unless
-        ``reshard_after_backward`` is set. A syncing backward always reshards,
-        since the optimizer step then changes the local shards.
+        Without gradient sync, or with its reduction deferred, the grads stay
+        on the unsharded params for later backwards to accumulate into, and the
+        params stay unsharded unless ``reshard_after_backward`` is set. A
+        syncing backward always reshards, since the optimizer step then changes
+        the local shards. Under ``set_manual_reshard(True)``, neither reshards.
         """
         with dist._spmd_no_typecheck():
             self._post_backward()
 
     def _post_backward(self, *, reshard: bool = True) -> None:
         # reshard=False keeps the unsharded params for a backward still to run.
-        if not self.bucket_storage._requires_gradient_sync:
+        if not self.syncs_grads:
             self.needs_sync = True
             if (
                 reshard
                 and self.is_unsharded
                 and self.bucket_storage._reshard_after_backward
             ):
-                self.reshard()
+                self._reshard_unless_manual()
             # After resharding, so a deferred grad's upcast never coexists with
             # the unsharded params.
             self._set_unsharded_grad_dtypes(defer_upcast=False)
@@ -1276,7 +1297,7 @@ class BucketRuntime:
             sharded_params.append(bucket_param.sharded_param)
         self._run_post_reduce_hook()
         if reshard and self.is_unsharded:
-            self.reshard()
+            self._reshard_unless_manual()
         if not grads:
             return
         # Promote over the real grads before the zeros exist, so zeros never
@@ -1339,9 +1360,6 @@ class BucketRuntime:
         # checker, since FlexShard's buffers carry no SPMD types; the trigger
         # wraps the typed inputs, so it stays checked.
         with dist._spmd_no_typecheck():
-            if self.in_standalone_scope:
-                self.standalone_call_unshard()
-                return None
             if _in_backward():
                 self.call_has_trigger.append(False)
                 self._unshard_for_recompute()
@@ -1372,9 +1390,6 @@ class BucketRuntime:
             self._pre_forward_compile()
             return None
         with dist._spmd_no_typecheck():
-            if self.in_standalone_scope:
-                self.standalone_call_unshard()
-                return None
             if _in_backward():
                 self._unshard_for_recompute()
                 return None
@@ -1493,6 +1508,7 @@ class BucketRuntime:
         return args, kwargs, True
 
     def _input_grads_ready(self, forward_pass: GroupForwardPass | None) -> None:
+        self.context.check_in_backward_scope(self)
         if forward_pass is None or forward_pass.completed:
             self.on_input_grads()
         else:
@@ -1503,8 +1519,6 @@ class BucketRuntime:
         if is_graph_tracing():
             if self._tracing_sharded_params:
                 self._swap_in_params(self._tracing_sharded_params.pop())
-            return
-        if self.in_standalone_scope:
             return
         has_trigger = self.call_has_trigger.pop() if self.call_has_trigger else False
         if _in_backward():
@@ -1519,17 +1533,46 @@ class BucketRuntime:
         """Post-forward hook of each module of a bucket that hooks several: the
         group's post-forward runs once the last module of the pass finishes. A
         module called on its own leaves the pass open, without post-forward,
-        as in FSDP2's partial group forward."""
+        as in FSDP2's partial group forward, unless the call completes it (see
+        ``_completes_standalone_call``)."""
         if is_graph_tracing():
             if self._tracing_sharded_params:
                 self._swap_in_params(self._tracing_sharded_params.pop())
             return
-        if self.in_standalone_scope or _in_backward() or mod not in self.modules_to_run:
+        if _in_backward() or mod not in self.modules_to_run:
             return
         self.modules_to_run.discard(mod)
-        if not self.modules_to_run:
+        if not self.modules_to_run or self._completes_standalone_call():
             with dist._spmd_no_typecheck():
                 self.complete_group_pass(output)
+
+    def _completes_standalone_call(self) -> bool:
+        """Whether a call of one of the bucket's modules on its own, outside
+        the root module's forward, completes the forward pass it opened, as
+        FSDP2 completes such calls of a ``fully_shard`` group's module.
+
+        A call with a post-backward trigger stays partial: its backward
+        finishes it (``on_partial_input_grads``). One without, because its
+        inputs need no grad, completes if no backward follows, so it leaves
+        nothing open, e.g. the output projection in validation. With grad, it
+        completes under ``set_partial_backward(True)``, or when no forward
+        awaits its backward, so its outputs re-gather the bucket in their
+        backward, whose end then finishes it, e.g. the output projection on a
+        frozen decoder's chunks. Otherwise that end would also finish the
+        buckets of the forward awaiting its backward.
+        """
+        forward_pass = self.group_pass
+        if (
+            self.context.root_forward_running
+            or forward_pass is None
+            or forward_pass.has_trigger
+        ):
+            return False
+        return (
+            not torch.is_grad_enabled()
+            or self.in_partial_backward
+            or not any(bucket.backward_calls for bucket in self.context.buckets)
+        )
 
     def complete_group_pass(self, output: Any) -> None:
         """Run the group's post-forward on ``output`` for its open forward
@@ -1558,7 +1601,7 @@ class BucketRuntime:
             or (tensors and not grad_outputs)
         ):
             # No backward will reach these params through this forward.
-            self.reshard()
+            self._reshard_unless_manual()
             return
         self.backward_calls += 1
         if not grad_outputs:
@@ -1582,7 +1625,7 @@ class BucketRuntime:
             persistent = {_storage_ptr(buffer) for buffer in self.persistent_buffers}
             # An output viewing the persistent storage would see it freed.
             if not any(_storage_ptr(value) in persistent for value in grad_outputs):
-                self.reshard()
+                self._reshard_unless_manual()
 
     def _pre_forward_compile(self) -> None:
         """Trace the bucket unshard and expose its outputs via ``_parameters``.
@@ -1610,6 +1653,15 @@ class BucketRuntime:
             raise NotImplementedError(
                 "FlexShard BucketSpec defer_post_backward is eager-only; "
                 "torch.compile reduce-scatters in the traced backward."
+            )
+        if (
+            self.bucket_storage._manual_reshard
+            or self.bucket_storage._defer_gradient_reduction
+            or self.in_partial_backward
+        ):
+            raise NotImplementedError(
+                "FlexShard set_manual_reshard, set_defer_gradient_reduction and "
+                "set_partial_backward are eager-only."
             )
         if len(self.bucket_storage._hook_module_fqns or ()) > 1:
             raise NotImplementedError(
@@ -1871,14 +1923,29 @@ def _install_bucket_unshard_hooks(
             ] = bucket_runtime
 
     if group_buckets:
+        root_module = bucket_storages[0]._module
+        root_module.register_forward_pre_hook(
+            functools.partial(_start_root_forward, tuple(group_buckets))
+        )
         # After the buckets' own hooks on the root module, if any.
-        bucket_storages[0]._module.register_forward_hook(
+        root_module.register_forward_hook(
             functools.partial(_complete_group_passes, tuple(group_buckets))
         )
     for module, buckets in owner_buckets.items():
         reshard_hook = functools.partial(_reshard_buckets, tuple(buckets.values()))
         module.register_state_dict_pre_hook(reshard_hook)
         module._register_load_state_dict_pre_hook(reshard_hook)
+
+
+def _start_root_forward(
+    buckets: tuple[BucketRuntime, ...], module: nn.Module, args: Any
+) -> None:
+    """Root pre-forward hook: until the root's post-forward, calls of the
+    modules of buckets of several modules are part of its forward."""
+    if is_graph_tracing() or _in_backward():
+        return
+    for bucket in buckets:
+        bucket.context.root_forward_running = True
 
 
 def _complete_group_passes(
@@ -1890,6 +1957,8 @@ def _complete_group_passes(
     completes such groups."""
     if is_graph_tracing() or _in_backward():
         return
+    for bucket in buckets:
+        bucket.context.root_forward_running = False
     with dist._spmd_no_typecheck():
         for bucket in buckets:
             if bucket.group_pass is not None:

@@ -6,13 +6,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import cast, TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
 from .bucket_comm import begin_explicit_bucket_unshard
@@ -45,7 +42,6 @@ from .utils import (
     _validate_eager_params,
     _validate_flex_shard_mesh,
     _validate_placements,
-    is_graph_tracing,
 )
 
 if TYPE_CHECKING:
@@ -238,78 +234,6 @@ class FlexShardModule:
             )
         if bucket.needs_finish():
             bucket.post_backward()
-
-    @contextmanager
-    def standalone_calls(self, module: nn.Module) -> Iterator[None]:
-        """Call ``module`` on its own any number of times, each call with its
-        own backward, while its buckets act as if it ran once.
-
-        For torchtitan's chunked loss, which runs the output projection on each
-        chunk of the hidden states, with a backward per chunk, between the
-        model's forward and its backward::
-
-            hidden = model(tokens)  # without lm_head
-            chunks = [c.detach().requires_grad_() for c in hidden.chunk(n)]
-            with model.standalone_calls(model.lm_head):
-                for chunk, target in zip(chunks, targets.chunk(n)):
-                    loss_fn(model.lm_head(chunk), target).backward()
-            hidden.backward(torch.cat([chunk.grad for chunk in chunks]))
-
-        On entry, the buckets that hold ``module``'s parameters are gathered,
-        once. Inside, calls of their modules only use the gathered parameters:
-        no forward pass, post-backward trigger, prefetch or forward-order entry.
-        Their backwards accumulate grads on the unsharded parameters, in each
-        parameter's grad dtype, and leave every bucket as it was. FSDP2's
-        ``set_manual_reshard``, ``set_defer_gradient_reduction`` and
-        ``set_partial_backward`` (pytorch/pytorch#207709) do this together for a
-        ``fully_shard`` group.
-
-        On exit, each bucket is finished according to what follows:
-
-        - A forward of the bucket still awaits its backward (above, the model's
-          forward ran the norm, which shares lm_head's bucket): the calls'
-          grads are reduce-scattered, and the parameters stay gathered for that
-          backward unless the bucket reshards after forward. That backward
-          reduces its own grads. FSDP2 reduce-scatters a ``fully_shard`` group
-          the same way under torchtitan's chunked loss: at the last chunk, then
-          in the group's backward.
-        - Without grad (eval): the parameters are resharded.
-        - Under manual backward finalization: nothing; ``finalize_backward()``
-          finishes the bucket.
-        - Otherwise no backward follows, e.g. a frozen decoder under a trainable
-          output projection: the grads are reduce-scattered and the parameters
-          resharded.
-
-        Call it outside backward, eagerly, around calls of ``module`` only.
-        After an exception inside, FlexShard's state is undefined, as after a
-        backward that raises.
-        """
-        if is_graph_tracing():
-            raise RuntimeError("FlexShard: standalone_calls() is eager only.")
-        buckets: dict[int, BucketRuntime] = {}
-        for param in module.parameters():
-            bucket = self._bucket_holding(param)
-            buckets[id(bucket)] = bucket
-        for bucket in buckets.values():
-            bucket.context.check_outside_backward("standalone_calls")
-            if bucket.in_standalone_scope:
-                raise RuntimeError(
-                    f"FlexShard: bucket {bucket.debug_fqn} is already in "
-                    "standalone_calls()."
-                )
-        grad_enabled = torch.is_grad_enabled()
-        with dist._spmd_no_typecheck():
-            for bucket in buckets.values():
-                bucket.unshard()
-                bucket.in_standalone_scope = True
-        try:
-            yield
-        finally:
-            for bucket in buckets.values():
-                bucket.in_standalone_scope = False
-        with dist._spmd_no_typecheck():
-            for bucket in buckets.values():
-                bucket.finish_standalone_calls(grad_enabled=grad_enabled)
 
     def bucket_storage_of(self, param: nn.Parameter) -> ShardedBucketStorage:
         """The bucket storage that holds ``param``, the local shard or, while
@@ -658,6 +582,8 @@ def relayout_bucket(
     )
     new_storage._requires_gradient_sync = bucket_storage._requires_gradient_sync
     new_storage._reshard_after_backward = bucket_storage._reshard_after_backward
+    new_storage._manual_reshard = bucket_storage._manual_reshard
+    new_storage._defer_gradient_reduction = bucket_storage._defer_gradient_reduction
     new_storage.copy_params_from(named_full_params)
     new_storage.install_sharded_params(device)
     for storage in storages:
