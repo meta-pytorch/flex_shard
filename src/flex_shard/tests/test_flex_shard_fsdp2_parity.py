@@ -298,39 +298,52 @@ def _head_reshard_settings(head) -> tuple[bool, bool]:
 
 
 def _chunked_loss(
-    model: _Decoder, head, tokens: torch.Tensor, targets: torch.Tensor
+    model: _Decoder,
+    head,
+    tokens: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    standalone: bool = False,
 ) -> torch.Tensor:
     """Forward and backward as torchtitan's ChunkedLossWrapper runs them.
 
     ``head`` is lm_head's fully_shard group or its bucket's storage. It stays
     unsharded across the chunks, without gradient sync until the last one,
     and gets its reshard settings back after them; the gradients of the
-    hidden states then go through the model in one backward.
+    hidden states then go through the model in one backward. With
+    ``standalone``, the bucket's ``standalone_calls()`` does the same instead
+    of the setters, with gradient sync on for the end of the calls.
     """
     hidden = model(tokens)
-    reshard_after_forward, reshard_after_backward = _head_reshard_settings(head)
-    head.set_reshard_after_forward(False)
-    head.set_reshard_after_backward(False)
-    _set_head_requires_gradient_sync(head, False)
-    head.unshard()
+    if standalone:
+        scope = model.standalone_calls(model.lm_head)
+    else:
+        reshard_after_forward, reshard_after_backward = _head_reshard_settings(head)
+        head.set_reshard_after_forward(False)
+        head.set_reshard_after_backward(False)
+        _set_head_requires_gradient_sync(head, False)
+        head.unshard()
+        scope = contextlib.nullcontext()
     chunks = [
         chunk.detach().requires_grad_() for chunk in hidden.chunk(_NUM_LOSS_CHUNKS)
     ]
     loss = torch.zeros((), device=device_type)
-    for idx, (chunk, target) in enumerate(
-        zip(chunks, targets.chunk(_NUM_LOSS_CHUNKS), strict=True)
-    ):
-        if idx == _NUM_LOSS_CHUNKS - 1:
-            _set_head_requires_gradient_sync(head, True)
-        chunk_loss = (
-            F.cross_entropy(model.lm_head(chunk).float(), target, reduction="sum")
-            / _BATCH
-        )
-        chunk_loss.backward()
-        loss += chunk_loss.detach()
-    head.set_reshard_after_forward(reshard_after_forward)
-    head.set_reshard_after_backward(reshard_after_backward)
-    head.reshard()
+    with scope:
+        for idx, (chunk, target) in enumerate(
+            zip(chunks, targets.chunk(_NUM_LOSS_CHUNKS), strict=True)
+        ):
+            if idx == _NUM_LOSS_CHUNKS - 1:
+                _set_head_requires_gradient_sync(head, True)
+            chunk_loss = (
+                F.cross_entropy(model.lm_head(chunk).float(), target, reduction="sum")
+                / _BATCH
+            )
+            chunk_loss.backward()
+            loss += chunk_loss.detach()
+    if not standalone:
+        head.set_reshard_after_forward(reshard_after_forward)
+        head.set_reshard_after_backward(reshard_after_backward)
+        head.reshard()
     hidden.backward(torch.cat([chunk.grad for chunk in chunks]))
     return loss
 
@@ -342,6 +355,7 @@ def _train_chunked_loss(
     steps: int,
     microbatches: int,
     no_sync: bool,
+    standalone: bool = False,
 ) -> list[dict[str, object]]:
     """``_train`` with ``_chunked_loss``; without sync, every microbatch but
     the last also keeps the parameters unsharded after backward, as
@@ -368,7 +382,9 @@ def _train_chunked_loss(
                 torch.randint(_VOCAB, (_BATCH,), generator=generator).to(device_type)
                 for _ in range(2)
             )
-            losses.append(_chunked_loss(model, head, tokens, targets))
+            losses.append(
+                _chunked_loss(model, head, tokens, targets, standalone=standalone)
+            )
         grads = {
             fqn: None if param.grad is None else _local(param.grad).detach().clone()
             for fqn, param in model.named_parameters()
@@ -551,6 +567,8 @@ class TestFlexShardChunkedLossFSDP2Parity(_FullyShardParity):
         # same reduce-scatters, with or without reshard after forward and
         # with gradient accumulation without sync, whose microbatches still
         # reduce-scatter the head group (the chunk loop turns its sync on).
+        # It does, driven by the same setters, or by standalone_calls(), which
+        # reduce-scatters lm_head's gradient at the end of the calls.
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         torch.manual_seed(0)
         reference = _Decoder()
@@ -569,9 +587,13 @@ class TestFlexShardChunkedLossFSDP2Parity(_FullyShardParity):
                 f"head_reshard_after_forward={head_reshard_after_forward}"
             )
             histories, recorded = [], []
-            for apply in (
-                _apply_fsdp2,
-                functools.partial(_apply_flex_shard, fsdp2_compatible=True),
+            flex_shard_compatible = functools.partial(
+                _apply_flex_shard, fsdp2_compatible=True
+            )
+            for apply, standalone in (
+                (_apply_fsdp2, False),
+                (flex_shard_compatible, False),
+                (flex_shard_compatible, True),
             ):
                 model = copy.deepcopy(reference).to(device_type)
                 apply(
@@ -590,16 +612,23 @@ class TestFlexShardChunkedLossFSDP2Parity(_FullyShardParity):
                             steps=3,
                             microbatches=microbatches,
                             no_sync=no_sync,
+                            standalone=standalone,
                         )
                     )
                 recorded.append(inputs["reduce_scatter"])
             # Their all-gathers may differ in number: a syncing backward always
             # reshards a bucket.
             self.assertTrue(recorded[0], msg=context)
-            self._assert_same_inputs(
-                recorded[0], recorded[1], f"{context} reduce_scatter"
-            )
-            self._assert_same_history(histories[0], histories[1], context)
+            for flex_recorded, flex_history, flex_context in zip(
+                recorded[1:],
+                histories[1:],
+                (f"{context} setters", f"{context} standalone_calls"),
+                strict=True,
+            ):
+                self._assert_same_inputs(
+                    recorded[0], flex_recorded, f"{flex_context} reduce_scatter"
+                )
+                self._assert_same_history(histories[0], flex_history, flex_context)
 
 
 if __name__ == "__main__":

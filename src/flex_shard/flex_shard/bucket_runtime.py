@@ -637,6 +637,9 @@ class BucketRuntime:
     module_position: int = 0
     modules_to_run: set[nn.Module] = field(default_factory=set, repr=False)
     group_pass: GroupForwardPass | None = None
+    # Inside FlexShardModule.standalone_calls(): calls of the bucket's modules
+    # only unshard, so their backwards leave it to finish_standalone_calls.
+    in_standalone_scope: bool = False
     # Whether a backward without gradient sync finished this bucket since its
     # last reduce-scatter, so the next syncing backward reduces it even if it
     # does not use the bucket. Unlike grad presence, the same on every rank.
@@ -1174,6 +1177,48 @@ class BucketRuntime:
             return
         self.post_backward()
 
+    def standalone_call_unshard(self) -> None:
+        """Pre-forward of a call inside ``FlexShardModule.standalone_calls()``:
+        the params, and nothing else. No forward pass, post-backward trigger,
+        prefetch or forward-order entry, so the call's backward accumulates
+        grads on the unsharded params and leaves this and every other bucket
+        alone."""
+        self._check_forward_allowed()
+        self.unshard()
+
+    def finish_standalone_calls(self, *, grad_enabled: bool) -> None:
+        """Finish the bucket at the end of ``FlexShardModule.standalone_calls()``,
+        according to what follows. ``grad_enabled`` is the grad mode the
+        calls ran in."""
+        if self.context.manual_backward_finalization:
+            # finalize_backward finishes it, as after any backward.
+            return
+        if not grad_enabled:
+            # Eval: no backward reaches these params.
+            self.reshard()
+            return
+        if self.backward_calls:
+            # A forward of the bucket still awaits its backward, e.g. the norm
+            # sharing the output projection's bucket under a chunked loss, so
+            # keep the params for it. Its trigger, or the end of that backward,
+            # reduces its grads.
+            # TODO(pytorch/torchtitan#5946): delete this reduce-scatter once
+            # FSDP2 also leaves the output projection's grads to the group's
+            # backward, which then reduce-scatters them with its own, once.
+            # Until then it reduce-scatters the calls' grads alone, as FSDP2
+            # does at the last chunk, so the two match. Grads kept from
+            # backwards without sync are already left to the group's backward,
+            # as torchtitan's fsdp_partial_backwards leaves them.
+            if self.bucket_storage._requires_gradient_sync and not self.needs_sync:
+                self._post_backward(reshard=False)
+            if self.bucket_storage._reshard_after_forward:
+                self.reshard()
+            return
+        # No backward follows, e.g. a frozen decoder under a trainable output
+        # projection, and the calls queued no end-of-backward callback.
+        self.post_backward()
+        self.context.wait_and_clear_reduce_grad_states(debug_fqn=None)
+
     def post_backward(self) -> None:
         """Reduce-scatter this backward's grads into the shards and reshard.
 
@@ -1294,6 +1339,9 @@ class BucketRuntime:
         # checker, since FlexShard's buffers carry no SPMD types; the trigger
         # wraps the typed inputs, so it stays checked.
         with dist._spmd_no_typecheck():
+            if self.in_standalone_scope:
+                self.standalone_call_unshard()
+                return None
             if _in_backward():
                 self.call_has_trigger.append(False)
                 self._unshard_for_recompute()
@@ -1324,6 +1372,9 @@ class BucketRuntime:
             self._pre_forward_compile()
             return None
         with dist._spmd_no_typecheck():
+            if self.in_standalone_scope:
+                self.standalone_call_unshard()
+                return None
             if _in_backward():
                 self._unshard_for_recompute()
                 return None
@@ -1453,6 +1504,8 @@ class BucketRuntime:
             if self._tracing_sharded_params:
                 self._swap_in_params(self._tracing_sharded_params.pop())
             return
+        if self.in_standalone_scope:
+            return
         has_trigger = self.call_has_trigger.pop() if self.call_has_trigger else False
         if _in_backward():
             # Activation-checkpoint recompute inside backward: this bucket's
@@ -1471,7 +1524,7 @@ class BucketRuntime:
             if self._tracing_sharded_params:
                 self._swap_in_params(self._tracing_sharded_params.pop())
             return
-        if _in_backward() or mod not in self.modules_to_run:
+        if self.in_standalone_scope or _in_backward() or mod not in self.modules_to_run:
             return
         self.modules_to_run.discard(mod)
         if not self.modules_to_run:

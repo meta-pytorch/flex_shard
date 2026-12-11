@@ -211,6 +211,12 @@ projection.
   bypass forward hooks.
 - **Partial forwards.** A bucket over several modules handles forwards that skip
   some of them, as torchtitan's chunked loss does.
+- **Standalone calls.** Inside `with model.standalone_calls(module):`, the
+  buckets holding `module`'s parameters stay gathered across calls of it on
+  their own, each with its own backward, such as torchtitan's chunked loss
+  calling the output projection per chunk. The backwards accumulate grads
+  without reduce-scatters and leave every bucket alone; the end of the scope
+  finishes the buckets for whatever follows.
 - **Errors.** FlexShard doesn't recover: after a backward raises, the next
   forward or `model.reshard()` raises too.
 
