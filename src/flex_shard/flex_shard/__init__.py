@@ -30,6 +30,7 @@ from .placement_contract import (
     set_partial_grad_group,
 )
 from .sharded_param import (
+    get_bucket_storage,
     get_global_shape,
     get_mesh,
     get_outer_layout,
@@ -48,6 +49,7 @@ __all__ = [
     "GlobalLayout",
     "GradientReduction",
     "flex_shard",
+    "get_bucket_storage",
     "get_flex_shard_global_layouts",
     "get_global_layout",
     "get_global_shape",

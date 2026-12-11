@@ -99,7 +99,7 @@ Coming from FSDP2:
 | `shard_placement_fn` returning `Shard(i)` | A `placement_fn` returning `Shard(i)`; one bucket may mix dims |
 | `fully_shard(layer.experts, mesh=efsdp_mesh)` | An expert `BucketSpec(..., mesh=efsdp_mesh)` |
 | `set_modules_to_forward_prefetch` / `set_modules_to_backward_prefetch` | `set_buckets_to_forward_prefetch` / `set_buckets_to_backward_prefetch` on `sharded_bucket_storages` entries |
-| `unshard()`, `reshard()`, `set_reshard_after_forward`, `set_manual_reshard`, `set_defer_gradient_reduction`, `set_partial_backward` on a group | The same methods on a bucket's storage, from `sharded_bucket_storages` or `model.bucket_storage_of(param)` |
+| `unshard()`, `reshard()`, `set_reshard_after_forward`, `set_manual_reshard`, `set_defer_gradient_reduction`, `set_partial_backward` on a group | The same methods on a bucket's storage, from `sharded_bucket_storages`, `model.bucket_storage_of(param)`, or `get_bucket_storage(param)` without the root module |
 | The optimizer holds DTensor parameters | The optimizer holds local shards; build it after sharding |
 | DCP saves DTensor state dicts | DCP saves local shards that declare their layouts ([Distributed checkpoints](#distributed-checkpoints)) |
 

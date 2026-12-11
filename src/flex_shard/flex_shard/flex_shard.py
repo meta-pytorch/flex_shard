@@ -239,7 +239,7 @@ class FlexShardModule:
         """The bucket storage that holds ``param``, the local shard or, while
         its bucket is unsharded, the unsharded param. It takes per-bucket
         calls, e.g. ``unshard()``, like the ``fully_shard`` group of an FSDP2
-        module."""
+        module. ``get_bucket_storage(param)`` finds it without this module."""
         return self._bucket_holding(param).bucket_storage
 
     def _bucket_holding(self, param: nn.Parameter) -> BucketRuntime:
