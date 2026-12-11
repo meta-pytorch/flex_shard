@@ -473,6 +473,201 @@ class TestFlexShardTraining(FSDPTest):
         self.assertEqual(len(packed_ptrs), len(model))
         self.assertEqual(packed_ptrs[0], packed_ptrs[1])
 
+    @skip_if_lt_x_gpu(2)
+    def test_reduced_grads_on_current_stream(self):
+        # The caching allocator takes a block from the pool of the stream that
+        # allocates it, and does not reuse memory freed on one stream for
+        # another stream's allocations: the local grad shards must come from
+        # the current stream's pool, not the reduce-grad stream's. Delayed
+        # reduce-scatters leave the current stream running ahead, so a
+        # reduction that wrote memory the current stream reused, or was freed
+        # into, would change the grads, which accumulate over two backwards.
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        placement_fns = {
+            "shard": per_param_placements,
+            "bucketed_block": make_bucketed_block_placement_fn(
+                dims=(0,), blocks_per_rank=(1,) * self.world_size
+            ),
+            "owned": make_bucketed_owned_full_param_placement_fn(),
+        }
+        mp_policies = {
+            "fp32": None,
+            "bf16_reduce": MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+            ),
+        }
+        original_reduce_scatter = dist.reduce_scatter_tensor
+
+        def delayed_reduce_scatter(*args, **kwargs):
+            torch.cuda._sleep(100_000_000)
+            return original_reduce_scatter(*args, **kwargs)
+
+        current_stream = torch.cuda.current_stream().cuda_stream
+        for placement, placement_fn in placement_fns.items():
+            for mp_name, mp_policy in mp_policies.items():
+                grads = {}
+                for delayed in (False, True):
+                    torch.manual_seed(0)
+                    model = torch.nn.Sequential(
+                        *(
+                            torch.nn.Linear(256, 256, device=device_type)
+                            for _ in range(3)
+                        )
+                    )
+                    flex_shard(
+                        model,
+                        buckets=[
+                            BucketSpec(
+                                [f"{index}.*"],
+                                placement_fn=placement_fn,
+                                mesh=mesh,
+                                mp_policy=mp_policy,
+                            )
+                            for index in range(len(model))
+                        ],
+                    )
+                    x = torch.randn(64, 256, device=device_type)
+                    if mp_policy is not None:
+                        x = x.to(mp_policy.param_dtype)
+                    with mock.patch.object(
+                        dist,
+                        "reduce_scatter_tensor",
+                        delayed_reduce_scatter if delayed else original_reduce_scatter,
+                    ):
+                        for _ in range(2):
+                            model(x).square().sum().backward()
+                    torch.cuda.synchronize()
+                    segments = torch.cuda.memory._snapshot()["segments"]
+                    grads[delayed] = {}
+                    for fqn, param in model.named_parameters():
+                        grad = param.grad
+                        assert grad is not None
+                        grads[delayed][fqn] = grad.clone()
+                        if grad.numel() == 0:
+                            # A param an owned placement puts on another rank
+                            continue
+                        ptr = grad.data_ptr()
+                        (segment,) = (
+                            segment
+                            for segment in segments
+                            if segment["address"]
+                            <= ptr
+                            < segment["address"] + segment["total_size"]
+                        )
+                        with self.subTest(
+                            placement=placement,
+                            mp_policy=mp_name,
+                            delayed=delayed,
+                            fqn=fqn,
+                        ):
+                            self.assertEqual(segment["stream"], current_stream)
+                with self.subTest(placement=placement, mp_policy=mp_name):
+                    self.assertEqual(grads[True], grads[False], atol=0, rtol=0)
+
+    @skip_if_lt_x_gpu(2)
+    def test_first_unshard_gathers_into_current_stream_memory(self):
+        # The caching allocator does not reuse memory freed on one stream for
+        # another stream's allocations. Refills of the persistent unsharded
+        # params gather into storage re-allocated on the current stream, so a
+        # first unshard that gathered into a buffer from the unshard stream's
+        # pool would leave a whole bucket cached there for the rest of
+        # training: the first unshard must gather into memory from the current
+        # stream's pool. Delayed all-gathers leave the current stream running
+        # ahead, so a gather that wrote memory before its last use there would
+        # change the results, over two steps (a first unshard and refills).
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        placement_fns = {
+            "bucketed_block": make_bucketed_block_placement_fn(
+                dims=(0,), blocks_per_rank=(1,) * self.world_size
+            ),
+            "owned": make_bucketed_owned_full_param_placement_fn(),
+        }
+        width = 256
+        bucket_nbytes = width * width * 4
+        original_all_gather_into_tensor = dist.all_gather_into_tensor
+        original_all_gather = dist.all_gather
+
+        def delayed(collective):
+            def run(*args, **kwargs):
+                torch.cuda._sleep(100_000_000)
+                return collective(*args, **kwargs)
+
+            return run
+
+        for placement, placement_fn in placement_fns.items():
+            results = {}
+            for delayed_gathers in (False, True):
+                torch.manual_seed(0)
+                model = torch.nn.Sequential(
+                    *(
+                        torch.nn.Linear(width, width, bias=False, device=device_type)
+                        for _ in range(3)
+                    )
+                )
+                flex_shard(
+                    model,
+                    buckets=[
+                        BucketSpec([f"{index}.*"], placement_fn=placement_fn, mesh=mesh)
+                        for index in range(len(model))
+                    ],
+                )
+                (context,) = getattr(
+                    model, bucket_runtime._EAGER_COMM_CONTEXTS_ATTR
+                ).values()
+                unshard_stream = context.unshard_stream.cuda_stream
+                x = torch.randn(64, width, device=device_type)
+                losses = []
+                with (
+                    mock.patch.object(
+                        dist,
+                        "all_gather_into_tensor",
+                        delayed(original_all_gather_into_tensor)
+                        if delayed_gathers
+                        else original_all_gather_into_tensor,
+                    ),
+                    mock.patch.object(
+                        dist,
+                        "all_gather",
+                        delayed(original_all_gather)
+                        if delayed_gathers
+                        else original_all_gather,
+                    ),
+                ):
+                    for step in range(2):
+                        if step == 0:
+                            torch.cuda.synchronize()
+                            torch.cuda.memory._record_memory_history(
+                                stacks="python", max_entries=100_000
+                            )
+                        loss = model(x).square().sum()
+                        loss.backward()
+                        losses.append(loss.detach())
+                        if step == 0:
+                            torch.cuda.synchronize()
+                            traces = torch.cuda.memory._snapshot()["device_traces"][
+                                torch.cuda.current_device()
+                            ]
+                            torch.cuda.memory._record_memory_history(enabled=None)
+                with self.subTest(placement=placement, delayed=delayed_gathers):
+                    unshard_stream_allocs = [
+                        trace["size"]
+                        for trace in traces
+                        if trace["action"] == "alloc"
+                        and trace["stream"] == unshard_stream
+                    ]
+                    self.assertLess(
+                        max(unshard_stream_allocs, default=0), bucket_nbytes
+                    )
+                results[delayed_gathers] = (
+                    losses,
+                    {
+                        fqn: param.grad.clone()
+                        for fqn, param in model.named_parameters()
+                    },
+                )
+            with self.subTest(placement=placement):
+                self.assertEqual(results[True], results[False], atol=0, rtol=0)
+
     def _check_unshard_buffer_lifetime(
         self,
         mesh,
@@ -520,6 +715,7 @@ class TestFlexShardTraining(FSDPTest):
         original_finish_prepared_unshard = placement_type.finish_prepared_unshard
         gathered_buffer_metadata = None
         reused_before_forward = None
+        unsharded_weight_ptr = None
         scratch_keepalive: list[torch.Tensor] = []
 
         def record_gathered_buffer(placement, prepared):
@@ -551,8 +747,9 @@ class TestFlexShardTraining(FSDPTest):
             return scratch_buffer.data_ptr() == data_ptr
 
         def probe_before_forward(module, args):
-            nonlocal reused_before_forward
+            nonlocal reused_before_forward, unsharded_weight_ptr
             reused_before_forward = try_reuse_gathered_buffer()
+            unsharded_weight_ptr = module.weight.data_ptr()
 
         before_forward_hook = model[0].register_forward_pre_hook(probe_before_forward)
         with mock.patch.object(
@@ -567,9 +764,14 @@ class TestFlexShardTraining(FSDPTest):
                     output = model[0](x)
         before_forward_hook.remove()
 
-        # The unshard copied the gathered bucket into the persistent buffers, so
-        # the all-gather output is reusable before module compute and backward.
-        self.assertTrue(reused_before_forward)
+        if placement_type is BucketedBlockShard:
+            # The first unshard gathered into the persistent bucket, which the
+            # unsharded weight views, so it stays allocated.
+            self.assertEqual(unsharded_weight_ptr, gathered_buffer_metadata[3])
+        else:
+            # The unshard copied the gathered output into the persistent
+            # buffers, so it is reusable before module compute and backward.
+            self.assertTrue(reused_before_forward)
         if not run_backward:
             self.assertEqual(output, x)
             return

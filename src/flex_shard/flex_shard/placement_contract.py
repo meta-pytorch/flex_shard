@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
@@ -364,7 +365,10 @@ class Placement(ABC):
     ) -> PlacementReduceGradResult:
         """Reduce prepared full gradients as ``reduction`` specifies and return
         local gradient shards. ``custom_placements.utils.reduce_scatter_grads``
-        implements ``reduction`` for one reduce-scatter."""
+        implements ``reduction`` for one reduce-scatter. Allocate the memory the
+        shards view with ``prepared.empty_output``, which takes it from the
+        stream that uses them (``prepared.output_stream``) when the bucket
+        runtime reduces on a side stream."""
         raise NotImplementedError
 
     def reduces_grads_in_param_layout(
@@ -389,13 +393,16 @@ class PlacementPreparedUnshard:
 
     ``persistent`` asks finish to back the full parameters with buffers the
     caller keeps across unshards (FSDP2-style persistent unsharded
-    parameters). On the first persistent unshard ``persistent_buffers`` is
-    None: the placement allocates fresh buffers on the current stream, backs
-    the full params with them only, and returns them as
-    ``PlacementUnshardResult.persistent_buffers``. On later unshards (refills)
-    the caller sets ``persistent_buffers`` to those buffers before run, with
-    storage it re-allocated on the current stream before the unshard stream
-    waited on it. The placement writes the new values into them, in the same
+    parameters). Their memory belongs to the stream that uses the full params,
+    the one current when the unshard began (``output_stream``, set by the
+    bucket runtime for an unshard on its unshard stream). On the first
+    persistent unshard ``persistent_buffers`` is None: the placement allocates
+    fresh buffers from that stream's pool, in run with ``empty_output`` or in
+    finish, which runs on that stream, backs the full params with them only,
+    and returns them as ``PlacementUnshardResult.persistent_buffers``. On later
+    unshards (refills) the caller sets ``persistent_buffers`` to those buffers
+    before run, with storage it re-allocated on that stream before the unshard
+    stream waited on it. The placement writes the new values into them, in the same
     layout, where it chooses: run may gather straight into them on the unshard
     stream, or finish may copy into them on the current stream. Finish returns
     them. A placement whose finish alone writes them
@@ -410,6 +417,25 @@ class PlacementPreparedUnshard:
     placement_state: Any
     persistent: bool = False
     persistent_buffers: list[torch.Tensor] | None = None
+    output_stream: torch.Stream | None = None
+
+    def empty_output(
+        self, numel: int, *, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """An uninitialized 1-D buffer for run to gather into and finish to
+        keep as a persistent buffer, allocated on ``output_stream`` if set
+        (``allocate_on_stream``), else on the current stream. For a persistent
+        unshard it is allocated outside inference mode, as the refills'
+        storage is, so a model first run under ``torch.inference_mode()`` can
+        still train."""
+        if not self.persistent:
+            return _empty_on_stream(
+                self.output_stream, numel, dtype=dtype, device=device
+            )
+        with torch.inference_mode(False):
+            return _empty_on_stream(
+                self.output_stream, numel, dtype=dtype, device=device
+            )
 
 
 @dataclass
@@ -438,12 +464,60 @@ class PlacementPreparedReduceGrad:
 
     ``buffers`` are tensors whose lifetime the bucket runtime owns.
     ``placement_state`` is private metadata passed back to the same placement's
-    reduce method.
+    reduce method. ``output_stream``, set by the bucket runtime for an eager
+    reduction, is the stream that uses the local gradient shards: the one
+    current when the reduction began; see ``empty_output``.
     """
 
     placement: Placement
     buffers: list[torch.Tensor]
     placement_state: Any
+    output_stream: torch.Stream | None = None
+
+    def empty_output(
+        self, numel: int, *, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """An uninitialized 1-D buffer for the reduction to write the local
+        gradient shards into, allocated on ``output_stream`` if set
+        (``allocate_on_stream``), else on the current stream."""
+        return _empty_on_stream(self.output_stream, numel, dtype=dtype, device=device)
+
+
+def _empty_on_stream(
+    stream: torch.Stream | None,
+    numel: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """``torch.empty(numel)`` from ``stream``'s pool (``allocate_on_stream``),
+    or from the current stream's if ``stream`` is None."""
+    if stream is None:
+        return torch.empty(numel, dtype=dtype, device=device)
+    return allocate_on_stream(
+        stream, device, lambda: torch.empty(numel, dtype=dtype, device=device)
+    )
+
+
+def allocate_on_stream(
+    stream: torch.Stream,
+    device: torch.device,
+    allocate: Callable[[], torch.Tensor],
+) -> torch.Tensor:
+    """Run ``allocate`` with ``stream`` current, so the caching allocator takes
+    the memory from that stream's pool, then make the current stream wait on
+    ``stream``: what the current stream writes there follows the memory's last
+    use on ``stream``, with no ``record_stream``. Whoever holds the tensor must
+    make ``stream`` wait on the current stream's last use before dropping it.
+    """
+    device_module = torch.get_device_module(device.type)
+    current_stream = device_module.current_stream(device)
+    if current_stream == stream:
+        return allocate()
+    with device_module.stream(stream):
+        tensor = allocate()
+    current_stream.wait_stream(stream)
+    return tensor
 
 
 @dataclass
@@ -455,6 +529,7 @@ class PlacementReduceGradResult:
 
 
 __all__ = [
+    "allocate_on_stream",
     "BucketParamStorageLayout",
     "BucketStorageLayout",
     "compose_global_layouts",
