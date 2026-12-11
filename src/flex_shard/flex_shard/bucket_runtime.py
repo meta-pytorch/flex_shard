@@ -33,7 +33,6 @@ from .bucket_comm import (
 from .bucket_storage import ParamInfo, ShardedBucketStorage
 from .utils import (
     _get_bucket_storage_debug_fqn,
-    _module_path_common_prefix,
     _outside_selective_checkpoint,
     _record_function_if_eager,
     alloc_grads_in_param_layout,
@@ -580,28 +579,6 @@ class BucketCommContext:
                 "leaves FlexShard's state undefined; restart training."
             )
 
-    def reset(self) -> None:
-        """Reshard every bucket and clear per-backward state, for
-        ``FlexShardModule.reshard()``. Unsharded params keep their grads, which
-        may be accumulated without sync.
-
-        A backward left unfinished, e.g. under manual backward finalization,
-        may also have left grad upcasts deferred. Restore them, as FSDP2's
-        post-backward does after every call, so the next backward that starts
-        a grad without sync keeps the upcast.
-        """
-        self.check_no_raised_backward()
-        self.take_pending_unshard(None)
-        self.wait_and_clear_reduce_grad_states(debug_fqn=None)
-        self.pending_finalization = None
-        # No backward follows the forwards so far.
-        self.outer_backward_pending = False
-        for bucket in self.buckets:
-            if bucket.is_unsharded:
-                bucket.reshard()
-            bucket.reset_backward_state()
-            bucket._set_unsharded_grad_dtypes(defer_upcast=False)
-
     def wait_and_clear_reduce_grad_states(
         self,
         debug_fqn: str | None,
@@ -804,37 +781,6 @@ class BucketRuntime:
         self.bucket_params = rebound.bucket_params
         self.fsdp2_reduce_scatter_order = None
         self.grads_in_param_layout = None
-
-    def forward_hook_module(self) -> nn.Module:
-        """Return the module whose forward triggers this bucket.
-
-        It is the deepest common ancestor of the bucket's params, so one
-        pre-forward unshard covers their accesses: a bucket with
-        "layers.0.attn.wq.weight" and "layers.0.mlp.w1.weight" hooks "layers.0".
-        Containers without a forward, such as ``ModuleList``, give way to their
-        nearest ancestor that runs one.
-        """
-        # Every name of a shared parameter counts, so the hooked module contains
-        # each of its uses.
-        path = _module_path_common_prefix(
-            [
-                ".".join(fqn.split(".")[:-1])
-                for info in self.infos
-                for fqn in (info.fqn, *info.shared_fqns)
-            ]
-        )
-        modules = [self.bucket_storage._module]
-        for part in path.split(".") if path else []:
-            modules.append(getattr(modules[-1], part))
-        target = next(
-            (
-                module
-                for module in reversed(modules)
-                if type(module).forward is not nn.Module.forward
-            ),
-            modules[0],
-        )
-        return getattr(target, "_checkpoint_wrapped_module", target)
 
     def begin_unshard(
         self,
@@ -1927,15 +1873,7 @@ def _install_bucket_unshard_hooks(
             raise AssertionError("Expected FlexShard bucket storage to be on CUDA.")
 
         bucket_runtime = BucketRuntime.from_bucket_storage(bucket_storage)
-        # A bucket whose patterns name modules hooks those (BucketSpec.patterns).
-        modules = (
-            [
-                _unwrap_checkpoint(bucket_storage._module.get_submodule(fqn))
-                for fqn in bucket_storage._hook_module_fqns
-            ]
-            if bucket_storage._hook_module_fqns
-            else [bucket_runtime.forward_hook_module()]
-        )
+        modules = [_unwrap_checkpoint(m) for m in bucket_storage.hook_modules()]
         bucket_runtime.module_position = min(module_positions[m] for m in modules)
         if len(modules) == 1:
             pre_hook = bucket_runtime.pre_forward_hook
