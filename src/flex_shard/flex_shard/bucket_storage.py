@@ -929,10 +929,12 @@ class ShardedBucketStorage:
         With torchtitan's chunked loss, for example, the output projection
         stays gathered across the chunks and for the norm's backward after
         them. Disabling it reshards nothing; the bucket's next post-backward,
-        or ``reshard()``, does. Enabling it while enabled raises, to catch
-        nesting; disabling is idempotent. Disable it before the backward that
-        finishes the step, or ``finalize_backward()``, which raise otherwise.
-        Eager only.
+        the end of the step's backward, or ``reshard()`` does. Enabling it
+        while enabled raises, to catch nesting; disabling is idempotent.
+        Disable it before the step's last backward: one that finishes the
+        step with it on raises, as does ``finalize_backward()``, and after one
+        under ``set_partial_backward(True)``, the next forward with grad
+        raises. Eager only.
         """
         if enabled and self._manual_reshard:
             raise RuntimeError(
@@ -956,8 +958,10 @@ class ShardedBucketStorage:
         chunk's backward instead reduce-scatters the projection's grads there,
         as FSDP2 does under torchtitan's chunked loss today. Disabling it
         reduces nothing. Enabling it while enabled raises; disabling is
-        idempotent. Disable it before the backward that finishes the step, or
-        ``finalize_backward()``, which raise otherwise. Eager only.
+        idempotent. Disable it before the step's last backward: one that finishes the
+        step with it on raises, as does ``finalize_backward()``, and after one
+        under ``set_partial_backward(True)``, the next forward with grad
+        raises. Eager only.
         """
         if enabled and self._defer_gradient_reduction:
             raise RuntimeError(
@@ -971,17 +975,18 @@ class ShardedBucketStorage:
         on its module.
 
         While enabled, a backward through this bucket's modules alone, e.g.
-        the output projection's on a detached chunk of hidden states,
-        prefetches no other bucket, and neither do calls of the bucket's
-        modules; a backward that reaches another bucket raises. Such a backward
-        finishes no other bucket anyway.
+        the output projection's on a detached chunk of hidden states, finishes
+        and prefetches no other bucket, and calls of the bucket's modules
+        prefetch none either; a backward that reaches another bucket raises.
         With ``set_defer_gradient_reduction`` and ``set_manual_reshard``, the
         bucket then stays gathered with its grads across such backwards, for a
         later backward through the rest of the model. Several buckets may be
         scoped at once. Enabling it while enabled raises; disabling is
-        idempotent. Call it outside backward, and disable it before the
-        backward that finishes the step, or ``finalize_backward()``, which
-        raise otherwise. Eager only.
+        idempotent. Call it outside backward. Disable it before the step's
+        last backward, e.g. before the last chunk's with a frozen decoder:
+        otherwise the next forward with grad raises, since no backward
+        finished the step, and ``finalize_backward()`` raises while it's on.
+        Eager only.
         """
         context, bucket = self._runtime()
         context.check_outside_backward("set_partial_backward")
