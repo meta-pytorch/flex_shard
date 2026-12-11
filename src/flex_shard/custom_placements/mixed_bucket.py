@@ -1294,7 +1294,7 @@ class MixedBucketPlacement(Placement):
             )
         state = prepared.placement_state
         send = prepared.buffers[0]
-        recv = torch.empty(
+        recv = prepared.empty_output(
             state.row_numel,
             dtype=send.dtype if state.transport is None else state.transport.recv_dtype,
             device=send.device,

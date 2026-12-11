@@ -555,7 +555,7 @@ class Shard(Placement):
             reduce_grads_on_one_rank(send_buf, reduction)
             recv_buf, buffers = send_buf, []
         else:
-            recv_buf = torch.empty(
+            recv_buf = prepared.empty_output(
                 send_buf.numel() // state.world_size,
                 dtype=send_buf.dtype,
                 device=send_buf.device,
