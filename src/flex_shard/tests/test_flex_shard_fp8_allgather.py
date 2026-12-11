@@ -440,6 +440,54 @@ class TestFp8AllGatherLayout(TestCase):
                 [torch.bfloat16, torch.bfloat16, torch.float32],
             )
 
+    def test_mixed_fp8_member_of_placement_subclass(self) -> None:
+        """A subclass of Fp8BucketedBlockShard joins a mixed bucket, which
+        quantizes through the subclass's hooks."""
+        quantized_shapes: list[torch.Size] = []
+
+        class _RecordingFp8BucketedBlockShard(Fp8BucketedBlockShard):
+            def _quantize_local_weight(
+                self, tensor: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                quantized_shapes.append(tensor.shape)
+                return super()._quantize_local_weight(tensor)
+
+        with (
+            single_rank_cpu_mesh() as mesh,
+            patch.object(
+                Fp8BucketedBlockShard,
+                "_local_packed_cache_context",
+                return_value=(torch.device("cpu"), None),
+            ),
+        ):
+            placement = _RecordingFp8BucketedBlockShard(
+                world_size=1,
+                weight_factory=_RecordingWeightFactory(),
+                block_size=4,
+            )
+            mixed = MixedBucketPlacement({})
+            fp8 = mixed.blockwise_quant_bucketed_block_shard(placement)
+            self.assertIsInstance(fp8, Fp8BucketedBlockShard)
+            self.assertEqual(fp8, placement)
+            named_params = [
+                ("w0", nn.Parameter(torch.randn(8, 8))),
+                ("w1", nn.Parameter(torch.randn(4, 8))),
+            ]
+            param_infos, _ = ShardedBucketStorage.create_param_infos(
+                named_params,
+                mesh,
+                {fqn: (fp8,) for fqn, _ in named_params},
+                MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+            )
+            infos = list(param_infos.values())
+            params = dict(named_params)
+            prepared = mixed.prepare_unshard_bucket(
+                [params[info.fqn].detach() for info in infos], infos, mesh, None
+            )
+            mixed.run_prepared_unshard(prepared)
+            mixed.finish_prepared_unshard(prepared)
+        self.assertEqual(quantized_shapes, [torch.Size((8, 8)), torch.Size((4, 8))])
+
     def test_fp8_cache_phase_detects_checkpoint_recompute(self) -> None:
         from torch.utils.checkpoint import checkpoint
 

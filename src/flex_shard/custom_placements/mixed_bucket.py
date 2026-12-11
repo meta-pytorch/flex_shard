@@ -404,7 +404,16 @@ class MixedBucketPlacement(Placement):
     ) -> BlockwiseQuantBucketedBlockShard:
         member = self._blockwise_quant_member
         if member is None:
-            member_type = _MIXED_BLOCKWISE_QUANT_MEMBER_TYPES.get(type(placement))
+            # Along the MRO, so a subclass that overrides format hooks joins
+            # as its base does; the mixed bucket packs and unpacks through it.
+            member_type = next(
+                (
+                    _MIXED_BLOCKWISE_QUANT_MEMBER_TYPES[cls]
+                    for cls in type(placement).__mro__
+                    if cls in _MIXED_BLOCKWISE_QUANT_MEMBER_TYPES
+                ),
+                None,
+            )
             if member_type is None:
                 raise TypeError(
                     "Mixed FlexShard buckets do not support blockwise quantized "
