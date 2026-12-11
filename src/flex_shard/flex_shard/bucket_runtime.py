@@ -31,6 +31,7 @@ from .bucket_comm import (
     UnshardHandle,
 )
 from .bucket_storage import ParamInfo, ShardedBucketStorage
+from .placement_contract import allocate_on_stream
 from .utils import (
     _get_bucket_storage_debug_fqn,
     _module_path_common_prefix,
@@ -910,6 +911,7 @@ class BucketRuntime:
                 reduce_grad_stream,
                 debug_fqn=self.debug_fqn,
             )
+            grad_stream = self.context.device_handle.current_stream(grads[0].device)
             with self.context.device_handle.stream(reduce_grad_stream):
                 with _record_function_if_eager(
                     "FlexShard::reduce_grad_accumulate",
@@ -920,6 +922,7 @@ class BucketRuntime:
                         _accumulate_sharded_grads(
                             sharded_params,
                             sharded_grads,
+                            grad_stream,
                         ),
                         reduce_grad_stream,
                     )
@@ -1871,22 +1874,42 @@ def _promote_reduce_dtype_over_grads(
 def _match_param_grad_layout(
     grad: torch.Tensor,
     param: nn.Parameter,
+    grad_stream: torch.Stream,
 ) -> torch.Tensor:
-    """Return a grad tensor suitable for assignment to ``param.grad``."""
+    """Return a grad tensor suitable for assignment to ``param.grad``. A cast or
+    stride copy on the grad's device is allocated on ``grad_stream``, the
+    stream that uses the grads (``allocate_on_stream``); a copy to another
+    device (CPU offload) is not."""
     dtype = param.grad_dtype or grad.dtype
-    if grad.dtype != dtype or grad.device != param.device:
+    on_grad_device = grad.device == param.device
+    if not on_grad_device:
         grad = grad.to(device=param.device, dtype=dtype)
+    elif grad.dtype != dtype:
+        source = grad
+        grad = allocate_on_stream(
+            grad_stream,
+            param.device,
+            lambda: torch.empty_like(source, dtype=dtype),
+        ).copy_(source)
     if grad.layout != param.layout:
         raise RuntimeError(
             "FlexShard reduced gradient layout does not match the local "
             f"parameter layout: grad={grad.layout}, param={param.layout}"
         )
     if grad.layout == torch.strided and grad.stride() != param.stride():
-        aligned = torch.empty_strided(
-            tuple(param.shape),
-            tuple(param.stride()),
-            dtype=dtype,
-            device=param.device,
+
+        def empty_aligned() -> torch.Tensor:
+            return torch.empty_strided(
+                tuple(param.shape),
+                tuple(param.stride()),
+                dtype=dtype,
+                device=param.device,
+            )
+
+        aligned = (
+            allocate_on_stream(grad_stream, param.device, empty_aligned)
+            if on_grad_device
+            else empty_aligned()
         )
         aligned.copy_(grad)
         grad = aligned
@@ -1896,15 +1919,22 @@ def _match_param_grad_layout(
 def _accumulate_sharded_grads(
     sharded_params: list[nn.Parameter],
     sharded_grads: list[torch.Tensor],
+    grad_stream: torch.Stream,
 ) -> list[torch.Tensor]:
-    """Cast sharded grads to param grad dtype/layout and accumulate into .grad."""
+    """Cast sharded grads to param grad dtype/layout and accumulate into .grad.
+
+    Returns what the reduce-grad handle holds until its release: the new
+    grads, and the existing grads that the adds, on the reduce-grad stream,
+    write, which an earlier reduction allocated on ``grad_stream``.
+    """
     stored_grads: list[torch.Tensor] = []
     for param, grad in zip(sharded_params, sharded_grads, strict=True):
-        grad = _match_param_grad_layout(grad, param)
+        grad = _match_param_grad_layout(grad, param, grad_stream)
         stored_grads.append(grad)
         if param.grad is None:
             param.grad = grad
         else:
+            stored_grads.append(param.grad)
             param.grad += grad
     return stored_grads
 

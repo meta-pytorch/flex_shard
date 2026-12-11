@@ -157,7 +157,16 @@ def begin_reduce_grad(
     reduce_grad_stream: torch.Stream,
     debug_fqn: str | None = None,
 ) -> ReduceGradHandle:
-    """Begin a bucket reduce-grad and return a handle for local grad shards."""
+    """Begin a bucket reduce-grad and return a handle for local grad shards.
+
+    The placement allocates the shards on the current stream
+    (``prepared.output_stream``), which uses them, also when
+    ``reduce_grad_stream`` is a side stream: the caching allocator does not
+    reuse memory freed on one stream for another stream's allocations, so
+    shards from the side stream's pool would keep that memory cached apart
+    from what backward frees. The handle holds the shards, and its release
+    makes the current stream wait for the reduction before dropping them.
+    """
     placement = _get_bucket_placement(infos, "reduce-grad")
     prepared = placement.prepare_reduce_grad(tensors, infos, mesh, debug_fqn)
     if is_graph_tracing():
@@ -167,6 +176,7 @@ def begin_reduce_grad(
     device = prepared.buffers[0].device
     device_handle = _get_device_handle(device.type)
     copy_in_stream = device_handle.current_stream(device)
+    prepared.output_stream = copy_in_stream
     copy_in_done = device_handle.Event()
     copy_in_done.record(copy_in_stream)
     with device_handle.stream(reduce_grad_stream):

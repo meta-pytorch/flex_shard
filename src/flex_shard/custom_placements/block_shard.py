@@ -514,7 +514,7 @@ class BlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
-        recv_buf = torch.empty(
+        recv_buf = prepared.empty_output(
             state.layout.padded_segment_numel,
             dtype=send_buf.dtype,
             device=send_buf.device,
@@ -1356,7 +1356,7 @@ class BucketedBlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
-        recv_buf = torch.empty(
+        recv_buf = prepared.empty_output(
             state.padded_segment_numel,
             dtype=send_buf.dtype,
             device=send_buf.device,

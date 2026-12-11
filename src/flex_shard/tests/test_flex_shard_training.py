@@ -473,6 +473,97 @@ class TestFlexShardTraining(FSDPTest):
         self.assertEqual(len(packed_ptrs), len(model))
         self.assertEqual(packed_ptrs[0], packed_ptrs[1])
 
+    @skip_if_lt_x_gpu(2)
+    def test_reduced_grads_on_current_stream(self):
+        # The caching allocator takes a block from the pool of the stream that
+        # allocates it, and does not reuse memory freed on one stream for
+        # another stream's allocations: the local grad shards must come from
+        # the current stream's pool, not the reduce-grad stream's. Delayed
+        # reduce-scatters leave the current stream running ahead, so a
+        # reduction that wrote memory the current stream reused, or was freed
+        # into, would change the grads, which accumulate over two backwards.
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        placement_fns = {
+            "shard": per_param_placements,
+            "bucketed_block": make_bucketed_block_placement_fn(
+                dims=(0,), blocks_per_rank=(1,) * self.world_size
+            ),
+            "owned": make_bucketed_owned_full_param_placement_fn(),
+        }
+        mp_policies = {
+            "fp32": None,
+            "bf16_reduce": MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+            ),
+        }
+        original_reduce_scatter = dist.reduce_scatter_tensor
+
+        def delayed_reduce_scatter(*args, **kwargs):
+            torch.cuda._sleep(100_000_000)
+            return original_reduce_scatter(*args, **kwargs)
+
+        current_stream = torch.cuda.current_stream().cuda_stream
+        for placement, placement_fn in placement_fns.items():
+            for mp_name, mp_policy in mp_policies.items():
+                grads = {}
+                for delayed in (False, True):
+                    torch.manual_seed(0)
+                    model = torch.nn.Sequential(
+                        *(
+                            torch.nn.Linear(256, 256, device=device_type)
+                            for _ in range(3)
+                        )
+                    )
+                    flex_shard(
+                        model,
+                        buckets=[
+                            BucketSpec(
+                                [f"{index}.*"],
+                                placement_fn=placement_fn,
+                                mesh=mesh,
+                                mp_policy=mp_policy,
+                            )
+                            for index in range(len(model))
+                        ],
+                    )
+                    x = torch.randn(64, 256, device=device_type)
+                    if mp_policy is not None:
+                        x = x.to(mp_policy.param_dtype)
+                    with mock.patch.object(
+                        dist,
+                        "reduce_scatter_tensor",
+                        delayed_reduce_scatter if delayed else original_reduce_scatter,
+                    ):
+                        for _ in range(2):
+                            model(x).square().sum().backward()
+                    torch.cuda.synchronize()
+                    segments = torch.cuda.memory._snapshot()["segments"]
+                    grads[delayed] = {}
+                    for fqn, param in model.named_parameters():
+                        grad = param.grad
+                        assert grad is not None
+                        grads[delayed][fqn] = grad.clone()
+                        if grad.numel() == 0:
+                            # A param an owned placement puts on another rank
+                            continue
+                        ptr = grad.data_ptr()
+                        (segment,) = (
+                            segment
+                            for segment in segments
+                            if segment["address"]
+                            <= ptr
+                            < segment["address"] + segment["total_size"]
+                        )
+                        with self.subTest(
+                            placement=placement,
+                            mp_policy=mp_name,
+                            delayed=delayed,
+                            fqn=fqn,
+                        ):
+                            self.assertEqual(segment["stream"], current_stream)
+                with self.subTest(placement=placement, mp_policy=mp_name):
+                    self.assertEqual(grads[True], grads[False], atol=0, rtol=0)
+
     def _check_unshard_buffer_lifetime(
         self,
         mesh,

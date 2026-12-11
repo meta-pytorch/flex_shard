@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, TYPE_CHECKING
 
@@ -364,7 +365,10 @@ class Placement(ABC):
     ) -> PlacementReduceGradResult:
         """Reduce prepared full gradients as ``reduction`` specifies and return
         local gradient shards. ``custom_placements.utils.reduce_scatter_grads``
-        implements ``reduction`` for one reduce-scatter."""
+        implements ``reduction`` for one reduce-scatter. Allocate the memory the
+        shards view with ``prepared.empty_output``, which takes it from the
+        stream that uses them (``prepared.output_stream``) when the bucket
+        runtime reduces on a side stream."""
         raise NotImplementedError
 
     def reduces_grads_in_param_layout(
@@ -438,12 +442,50 @@ class PlacementPreparedReduceGrad:
 
     ``buffers`` are tensors whose lifetime the bucket runtime owns.
     ``placement_state`` is private metadata passed back to the same placement's
-    reduce method.
+    reduce method. ``output_stream``, set by the bucket runtime for an eager
+    reduction, is the stream that uses the local gradient shards: the one
+    current when the reduction began; see ``empty_output``.
     """
 
     placement: Placement
     buffers: list[torch.Tensor]
     placement_state: Any
+    output_stream: torch.Stream | None = None
+
+    def empty_output(
+        self, numel: int, *, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """An uninitialized 1-D buffer for the reduction to write the local
+        gradient shards into, allocated on ``output_stream`` if set
+        (``allocate_on_stream``), else on the current stream."""
+        if self.output_stream is None:
+            return torch.empty(numel, dtype=dtype, device=device)
+        return allocate_on_stream(
+            self.output_stream,
+            device,
+            lambda: torch.empty(numel, dtype=dtype, device=device),
+        )
+
+
+def allocate_on_stream(
+    stream: torch.Stream,
+    device: torch.device,
+    allocate: Callable[[], torch.Tensor],
+) -> torch.Tensor:
+    """Run ``allocate`` with ``stream`` current, so the caching allocator takes
+    the memory from that stream's pool, then make the current stream wait on
+    ``stream``: what the current stream writes there follows the memory's last
+    use on ``stream``, with no ``record_stream``. Whoever holds the tensor must
+    make ``stream`` wait on the current stream's last use before dropping it.
+    """
+    device_module = torch.get_device_module(device.type)
+    current_stream = device_module.current_stream(device)
+    if current_stream == stream:
+        return allocate()
+    with device_module.stream(stream):
+        tensor = allocate()
+    current_stream.wait_stream(stream)
+    return tensor
 
 
 @dataclass
@@ -455,6 +497,7 @@ class PlacementReduceGradResult:
 
 
 __all__ = [
+    "allocate_on_stream",
     "BucketParamStorageLayout",
     "BucketStorageLayout",
     "compose_global_layouts",
