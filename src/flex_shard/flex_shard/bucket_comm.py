@@ -108,7 +108,12 @@ def begin_bucket_unshard(
     ``persistent_buffers`` of an earlier unshard, the unshard refills them, in
     run or in finish as the placement chooses. Their storage is re-allocated on
     the current stream already, or, if the placement refills them in finish,
-    is re-allocated before finish.
+    is re-allocated before finish. A first unshard that gathers in run into
+    what it keeps allocates that on the current stream too
+    (``prepared.output_stream``): the caching allocator does not reuse memory
+    freed on one stream for another stream's allocations, so from the unshard
+    stream's pool it would stay cached there after the first reshard, since
+    refills allocate on the current stream.
     """
     placement = _get_bucket_placement(infos, "unshard")
 
@@ -119,13 +124,15 @@ def begin_bucket_unshard(
 
     device = tensors[0].device
     device_handle = _get_device_handle(device.type)
+    copy_in_stream = device_handle.current_stream(device)
     copy_in_done = device_handle.Event()
-    copy_in_done.record(device_handle.current_stream(device))
+    copy_in_done.record(copy_in_stream)
     with device_handle.stream(unshard_stream):
         unshard_stream.wait_event(copy_in_done)
         prepared = placement.prepare_unshard_bucket(tensors, infos, mesh, debug_fqn)
         prepared.persistent = True
         prepared.persistent_buffers = persistent_buffers
+        prepared.output_stream = copy_in_stream
         if persistent_buffers is None:
             prepared.placement.run_prepared_unshard(prepared)
         else:
@@ -157,7 +164,16 @@ def begin_reduce_grad(
     reduce_grad_stream: torch.Stream,
     debug_fqn: str | None = None,
 ) -> ReduceGradHandle:
-    """Begin a bucket reduce-grad and return a handle for local grad shards."""
+    """Begin a bucket reduce-grad and return a handle for local grad shards.
+
+    The placement allocates the shards on the current stream
+    (``prepared.output_stream``), which uses them, also when
+    ``reduce_grad_stream`` is a side stream: the caching allocator does not
+    reuse memory freed on one stream for another stream's allocations, so
+    shards from the side stream's pool would keep that memory cached apart
+    from what backward frees. The handle holds the shards, and its release
+    makes the current stream wait for the reduction before dropping them.
+    """
     placement = _get_bucket_placement(infos, "reduce-grad")
     prepared = placement.prepare_reduce_grad(tensors, infos, mesh, debug_fqn)
     if is_graph_tracing():
@@ -167,6 +183,7 @@ def begin_reduce_grad(
     device = prepared.buffers[0].device
     device_handle = _get_device_handle(device.type)
     copy_in_stream = device_handle.current_stream(device)
+    prepared.output_stream = copy_in_stream
     copy_in_done = device_handle.Event()
     copy_in_done.record(copy_in_stream)
     with device_handle.stream(reduce_grad_stream):
@@ -227,6 +244,26 @@ class SyncUnshardResult(UnshardHandle):
 
     def finish(self) -> PlacementUnshardResult:
         return PlacementUnshardResult(self.full_params)
+
+    def wait(self) -> None:
+        return
+
+    def release_buffers(self) -> None:
+        return
+
+
+@dataclass
+class InPlaceUnshardResult(UnshardHandle):
+    """The unshard of a bucket whose full params view its local shards in
+    place (see ``PlacementUnshardResult.persistent_buffers``): nothing to
+    gather, so it finishes into the same persistent buffers."""
+
+    persistent_buffers: list[torch.Tensor]
+
+    def finish(self) -> PlacementUnshardResult:
+        return PlacementUnshardResult(
+            full_params=[], persistent_buffers=list(self.persistent_buffers)
+        )
 
     def wait(self) -> None:
         return
