@@ -572,8 +572,16 @@ class TestFlexShardEagerRuntime(TestCase):
         model.layers[1].register_forward_hook(probe)
 
         x = torch.randn(4, 8, device="cuda")
+        # Over the local shards: after a forward the params stay unsharded.
+        optim = torch.optim.SGD(model.parameters(), lr=0.1)
+        ref_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
         with torch.inference_mode():  # the first unshard runs in inference mode
             model(x)
+        # A forward without grad reshards only buckets that reshard after
+        # forward, as in FSDP2.
+        self.assertTrue(
+            all(bucket.is_unsharded != reshard_after_forward for bucket in buckets)
+        )
         persistent = [param for bucket in buckets for param in bucket.unsharded_params]
         # On one rank, the Shard and BucketedBlockShard buckets' full params view
         # their local shards in place, which reshard keeps; the head's mixed
@@ -586,8 +594,6 @@ class TestFlexShardEagerRuntime(TestCase):
             buffer for bucket in buckets[:2] for buffer in bucket.persistent_buffers
         ]
         buffers = buckets[2].persistent_buffers
-        optim = torch.optim.SGD(model.parameters(), lr=0.1)
-        ref_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
         for step in range(3):
             if step == 1:
                 # Freezing a local shard after flex_shard() takes effect. The
@@ -1143,20 +1149,21 @@ class TestFlexShardEagerRuntime(TestCase):
 
     def test_chunked_head_without_grad_then_training(self):
         # Without grad (validation), each call of the head completes the
-        # forward pass it opens, so it leaves nothing open; it reshards, unless
-        # set_manual_reshard keeps the bucket gathered across the calls until
-        # reshard(). A pass left open would make the next training forward's
-        # norm join it, without a post-backward trigger, so the bucket would
-        # keep its params and the head's grads until the end of the backward.
+        # forward pass it opens, so it leaves nothing open. As in FSDP2, a
+        # bucket that doesn't reshard after forward stays gathered after a
+        # forward without grad, until reshard(): set_manual_reshard's, at the
+        # end of the calls, or the module's. A pass left open would make the
+        # next training forward's norm join it, without a post-backward
+        # trigger, so the bucket would keep its params and the head's grads
+        # until the end of the backward.
         num_chunks = 3
         with single_rank_cuda_mesh() as mesh:
             model, reference, layer_bucket, head_bucket = self._head_model(mesh)
             head_storage = head_bucket.bucket_storage
             x = torch.randn(6, 8, device="cuda")
             targets = torch.randint(16, (6,), device="cuda")
-            # The forward without grad reshards after the norm, so the calls
-            # gather again: each one, or once, before them.
-            for storage, gathers in ((None, 1 + num_chunks), (head_storage, 2)):
+            # The norm's forward gathers the bucket, which the calls reuse.
+            for storage in (None, head_storage):
                 with (
                     torch.no_grad(),
                     _count_collectives([head_bucket]) as (
@@ -1164,13 +1171,14 @@ class TestFlexShardEagerRuntime(TestCase):
                     ),
                 ):
                     _chunked_loss_with_overrides(model, x, targets, num_chunks, storage)
-                self.assertFalse(head_bucket.is_unsharded)
+                self.assertEqual(head_bucket.is_unsharded, storage is None)
                 self.assertIsNone(head_bucket.group_pass)
                 self.assertEqual(head_bucket.modules_to_run, set())
                 self.assertEqual(head_bucket.backward_calls, 0)
                 self.assertEqual(
-                    (head_gathers.call_count, head_reduces.call_count), (gathers, 0)
+                    (head_gathers.call_count, head_reduces.call_count), (1, 0)
                 )
+                model.reshard()
 
             # The layer's reduce-scatter runs after the norm's backward, by
             # which point the norm's trigger has finished the head's bucket.
@@ -1238,10 +1246,12 @@ class TestFlexShardEagerRuntime(TestCase):
                     observed,
                     [(True, 0, False)] * (num_chunks - 1) + [(False, 0, True)],
                 )
-                # The metrics call's, and the explicit unshard's, after the
-                # frozen norm's forward reshards.
+                # The metrics call's: the frozen norm's forward, whose output
+                # needs no grad, keeps the bucket gathered, as FSDP2 does
+                # without reshard-after-forward, so the explicit unshard
+                # gathers nothing.
                 self.assertEqual(
-                    (head_gathers.call_count, head_reduces.call_count), (2, 1)
+                    (head_gathers.call_count, head_reduces.call_count), (1, 1)
                 )
                 self._assert_grads_match(model, reference)
 

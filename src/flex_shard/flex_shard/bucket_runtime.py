@@ -1669,8 +1669,13 @@ class BucketRuntime:
             or not torch.is_grad_enabled()
             or (tensors and not grad_outputs)
         ):
-            # No backward will reach these params through this forward.
-            self._reshard_unless_manual()
+            # No backward reaches these params through this forward's outputs.
+            # One may still recompute it: reentrant activation checkpointing,
+            # as Megatron's recompute, runs the forward without grad. So
+            # reshard only if resharding after forward, as FSDP2 does, rather
+            # than free the params for the recompute to gather them again.
+            if self.bucket_storage._reshard_after_forward:
+                self._reshard_unless_manual()
             return
         self.backward_calls += 1
         if self.context.root_forward_running:

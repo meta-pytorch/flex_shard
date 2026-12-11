@@ -1753,6 +1753,94 @@ class TestFlexShardTraining(FSDPTest):
                         )
 
     @skip_if_lt_x_gpu(2)
+    def test_no_grad_forward_keeps_params_unless_resharding_after_forward(self):
+        # As in FSDP2, a forward without grad reshards only a bucket that
+        # reshards after forward. Under reentrant activation checkpointing, as
+        # Megatron's recompute, that forward still has a backward, whose
+        # recompute then gathers no bucket again: each step all-gathers each
+        # bucket once, and training matches an unsharded model.
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        patterns = ("stem.*", "blocks.0.*", "blocks.1.*", "head.*")
+
+        class ReentrantBlocks(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.stem = torch.nn.Linear(8, 8)
+                self.blocks = torch.nn.ModuleList(
+                    torch.nn.Linear(8, 8) for _ in range(2)
+                )
+                self.head = torch.nn.Linear(8, 4)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x = self.stem(x)
+                for block in self.blocks:
+                    x = torch.utils.checkpoint.checkpoint(
+                        lambda t, block=block: torch.relu(block(t)),
+                        x,
+                        use_reentrant=True,
+                    )
+                return self.head(x)
+
+        for reshard_after_forward in (False, True):
+            with self.subTest(reshard_after_forward=reshard_after_forward):
+                torch.manual_seed(0)
+                model = ReentrantBlocks().to(device_type)
+                reference = copy.deepcopy(model)
+                flex_shard(
+                    model,
+                    buckets=[
+                        BucketSpec(
+                            [pattern],
+                            placement_fn=per_param_placements,
+                            mesh=mesh,
+                            reshard_after_forward=reshard_after_forward,
+                        )
+                        for pattern in patterns
+                    ],
+                )
+                buckets = [
+                    bucket
+                    for context in model._flex_shard_eager_comm_contexts.values()
+                    for bucket in context.buckets
+                ]
+                x = torch.randn(4, 8, device=device_type)
+                with torch.no_grad():
+                    model(x)
+                self.assertEqual(
+                    [bucket.is_unsharded for bucket in buckets],
+                    [not reshard_after_forward] * len(patterns),
+                )
+                model.reshard()
+                if reshard_after_forward:
+                    continue
+                optim = torch.optim.SGD(model.parameters(), lr=0.1)
+                reference_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
+                all_gather_single = dist.all_gather_single
+                all_gathers = []
+
+                def counting_all_gather_single(*args, **kwargs):
+                    all_gathers.append(None)
+                    return all_gather_single(*args, **kwargs)
+
+                with mock.patch.object(
+                    dist, "all_gather_single", counting_all_gather_single
+                ):
+                    # Later steps' losses match only if the updates reach the
+                    # gathered params.
+                    for _ in range(3):
+                        all_gathers.clear()
+                        loss = model(x).sum()
+                        loss.backward()
+                        optim.step()
+                        optim.zero_grad()
+                        self.assertEqual(len(all_gathers), len(patterns))
+                        reference_loss = reference(x).sum()
+                        reference_loss.backward()
+                        reference_optim.step()
+                        reference_optim.zero_grad()
+                        torch.testing.assert_close(loss, reference_loss)
+
+    @skip_if_lt_x_gpu(2)
     def test_shard_all_gathers_in_place(self):
         # With a narrower unsharded dtype, Shard casts the local shard straight
         # into its chunk of the gather buffer and all-gathers in place, as
