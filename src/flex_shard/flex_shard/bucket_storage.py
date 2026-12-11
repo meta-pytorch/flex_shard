@@ -971,9 +971,10 @@ class ShardedBucketStorage:
         on its module.
 
         While enabled, a backward through this bucket's modules alone, e.g.
-        the output projection's on a detached chunk of hidden states, finishes
-        no other bucket and prefetches none, and calls of the bucket's modules
-        prefetch none either; a backward that reaches another bucket raises.
+        the output projection's on a detached chunk of hidden states,
+        prefetches no other bucket, and neither do calls of the bucket's
+        modules; a backward that reaches another bucket raises. Such a backward
+        finishes no other bucket anyway.
         With ``set_defer_gradient_reduction`` and ``set_manual_reshard``, the
         bucket then stays gathered with its grads across such backwards, for a
         later backward through the rest of the model. Several buckets may be

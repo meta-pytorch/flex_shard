@@ -466,8 +466,9 @@ class BucketCommContext:
         queues its final callback only from a pre-backward hook. A backward
         that only ran post-backward triggers, e.g. of a module called on its
         own on chunks of an output, so leaves the other buckets' forward to a
-        later backward. Under ``set_partial_backward(True)``, only the scoped
-        buckets are finished. With manual backward finalization, or outside a
+        later backward. Overrides must be off when it finishes the buckets,
+        unless ``set_partial_backward(True)`` scopes the backward, e.g. to a
+        frozen decoder's chunk. With manual backward finalization, or outside a
         backward (``finalize_backward``), nothing is queued.
         """
         if self.manual_backward_finalization or not _in_backward():
@@ -506,17 +507,13 @@ class BucketCommContext:
         A bucket that defers its post-backward must be finished before a
         syncing backward that ran its module's backward ends, since its late
         grads may not exist yet; outside backward (``finalize_backward``), they
-        do. Under ``set_partial_backward(True)``, it finishes only the scoped
-        buckets, as FSDP2's final callback then finalizes only the scope."""
+        do."""
         buckets = (
             reversed(sorted(self.buckets, key=lambda bucket: bucket.module_position))
             if reverse_module_order
             else self.buckets
         )
-        scoped = self.in_partial_backward()
         for bucket in buckets:
-            if scoped and not bucket.in_partial_backward:
-                continue
             if bucket.needs_finish():
                 if (
                     bucket.bucket_storage._defer_post_backward
@@ -1555,11 +1552,10 @@ class BucketRuntime:
         finishes it (``on_partial_input_grads``). One without, because its
         inputs need no grad, completes if no backward follows, so it leaves
         nothing open, e.g. the output projection in validation. With grad, it
-        completes under ``set_partial_backward(True)``, or when no forward
-        awaits its backward, so its outputs re-gather the bucket in their
-        backward, whose end then finishes it, e.g. the output projection on a
-        frozen decoder's chunks. Otherwise that end would also finish the
-        buckets of the forward awaiting its backward.
+        completes when no forward awaits its backward, so its outputs re-gather
+        the bucket in their backward, whose end then finishes it, e.g. the
+        output projection on a frozen decoder's chunks. Otherwise that end
+        would also finish the buckets of the forward awaiting its backward.
         """
         forward_pass = self.group_pass
         if (
@@ -1568,10 +1564,8 @@ class BucketRuntime:
             or forward_pass.has_trigger
         ):
             return False
-        return (
-            not torch.is_grad_enabled()
-            or self.in_partial_backward
-            or not any(bucket.backward_calls for bucket in self.context.buckets)
+        return not torch.is_grad_enabled() or not any(
+            bucket.backward_calls for bucket in self.context.buckets
         )
 
     def complete_group_pass(self, output: Any) -> None:
