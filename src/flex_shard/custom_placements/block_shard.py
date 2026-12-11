@@ -982,8 +982,12 @@ class BucketedBlockShard(Placement):
             # A refill gathers straight into the persistent bucket.
             gathered_bucket = prepared.persistent_buffers[0]
         else:
-            gathered_bucket = send_buf.new_empty(
-                self._bucket_layout(state.infos[0]).global_numel
+            # The first unshard gathers into what becomes the persistent
+            # bucket, from the pool of the stream that keeps it.
+            gathered_bucket = prepared.empty_output(
+                self._bucket_layout(state.infos[0]).global_numel,
+                dtype=send_buf.dtype,
+                device=send_buf.device,
             )
             prepared.buffers.insert(1, gathered_bucket)
         world_size = dist.get_world_size(state.pg)
@@ -1028,16 +1032,10 @@ class BucketedBlockShard(Placement):
                 full_params=[],
                 persistent_buffers=list(prepared.persistent_buffers),
             )
-        gathered_bucket = prepared.buffers[1]
-        if prepared.persistent:
-            # The first unshard: the gathered bucket comes from the unshard
-            # stream, and persistent storage lives on the current stream, so
-            # copy into it. Refills gather into it.
-            bucket = torch.empty_like(gathered_bucket)
-            with _record_copy_out_if_eager():
-                bucket.copy_(gathered_bucket)
-        else:
-            bucket = gathered_bucket
+        # The first unshard gathered into the bucket, which a persistent
+        # unshard keeps (run allocated it on the stream that keeps it), and
+        # refills gather into.
+        bucket = prepared.buffers[1]
         full_params: list[torch.Tensor] = []
         for info in prepared.placement_state.infos:
             param_offset = self._param_layout(info).param_offset

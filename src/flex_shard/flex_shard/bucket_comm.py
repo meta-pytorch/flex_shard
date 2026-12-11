@@ -108,7 +108,12 @@ def begin_bucket_unshard(
     ``persistent_buffers`` of an earlier unshard, the unshard refills them, in
     run or in finish as the placement chooses. Their storage is re-allocated on
     the current stream already, or, if the placement refills them in finish,
-    is re-allocated before finish.
+    is re-allocated before finish. A first unshard that gathers in run into
+    what it keeps allocates that on the current stream too
+    (``prepared.output_stream``): the caching allocator does not reuse memory
+    freed on one stream for another stream's allocations, so from the unshard
+    stream's pool it would stay cached there after the first reshard, since
+    refills allocate on the current stream.
     """
     placement = _get_bucket_placement(infos, "unshard")
 
@@ -119,13 +124,15 @@ def begin_bucket_unshard(
 
     device = tensors[0].device
     device_handle = _get_device_handle(device.type)
+    copy_in_stream = device_handle.current_stream(device)
     copy_in_done = device_handle.Event()
-    copy_in_done.record(device_handle.current_stream(device))
+    copy_in_done.record(copy_in_stream)
     with device_handle.stream(unshard_stream):
         unshard_stream.wait_event(copy_in_done)
         prepared = placement.prepare_unshard_bucket(tensors, infos, mesh, debug_fqn)
         prepared.persistent = True
         prepared.persistent_buffers = persistent_buffers
+        prepared.output_stream = copy_in_stream
         if persistent_buffers is None:
             prepared.placement.run_prepared_unshard(prepared)
         else:

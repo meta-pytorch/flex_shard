@@ -393,13 +393,16 @@ class PlacementPreparedUnshard:
 
     ``persistent`` asks finish to back the full parameters with buffers the
     caller keeps across unshards (FSDP2-style persistent unsharded
-    parameters). On the first persistent unshard ``persistent_buffers`` is
-    None: the placement allocates fresh buffers on the current stream, backs
-    the full params with them only, and returns them as
-    ``PlacementUnshardResult.persistent_buffers``. On later unshards (refills)
-    the caller sets ``persistent_buffers`` to those buffers before run, with
-    storage it re-allocated on the current stream before the unshard stream
-    waited on it. The placement writes the new values into them, in the same
+    parameters). Their memory belongs to the stream that uses the full params,
+    the one current when the unshard began (``output_stream``, set by the
+    bucket runtime for an unshard on its unshard stream). On the first
+    persistent unshard ``persistent_buffers`` is None: the placement allocates
+    fresh buffers from that stream's pool, in run with ``empty_output`` or in
+    finish, which runs on that stream, backs the full params with them only,
+    and returns them as ``PlacementUnshardResult.persistent_buffers``. On later
+    unshards (refills) the caller sets ``persistent_buffers`` to those buffers
+    before run, with storage it re-allocated on that stream before the unshard
+    stream waited on it. The placement writes the new values into them, in the same
     layout, where it chooses: run may gather straight into them on the unshard
     stream, or finish may copy into them on the current stream. Finish returns
     them. A placement whose finish alone writes them
@@ -414,6 +417,25 @@ class PlacementPreparedUnshard:
     placement_state: Any
     persistent: bool = False
     persistent_buffers: list[torch.Tensor] | None = None
+    output_stream: torch.Stream | None = None
+
+    def empty_output(
+        self, numel: int, *, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """An uninitialized 1-D buffer for run to gather into and finish to
+        keep as a persistent buffer, allocated on ``output_stream`` if set
+        (``allocate_on_stream``), else on the current stream. For a persistent
+        unshard it is allocated outside inference mode, as the refills'
+        storage is, so a model first run under ``torch.inference_mode()`` can
+        still train."""
+        if not self.persistent:
+            return _empty_on_stream(
+                self.output_stream, numel, dtype=dtype, device=device
+            )
+        with torch.inference_mode(False):
+            return _empty_on_stream(
+                self.output_stream, numel, dtype=dtype, device=device
+            )
 
 
 @dataclass
@@ -458,13 +480,23 @@ class PlacementPreparedReduceGrad:
         """An uninitialized 1-D buffer for the reduction to write the local
         gradient shards into, allocated on ``output_stream`` if set
         (``allocate_on_stream``), else on the current stream."""
-        if self.output_stream is None:
-            return torch.empty(numel, dtype=dtype, device=device)
-        return allocate_on_stream(
-            self.output_stream,
-            device,
-            lambda: torch.empty(numel, dtype=dtype, device=device),
-        )
+        return _empty_on_stream(self.output_stream, numel, dtype=dtype, device=device)
+
+
+def _empty_on_stream(
+    stream: torch.Stream | None,
+    numel: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """``torch.empty(numel)`` from ``stream``'s pool (``allocate_on_stream``),
+    or from the current stream's if ``stream`` is None."""
+    if stream is None:
+        return torch.empty(numel, dtype=dtype, device=device)
+    return allocate_on_stream(
+        stream, device, lambda: torch.empty(numel, dtype=dtype, device=device)
+    )
 
 
 def allocate_on_stream(
