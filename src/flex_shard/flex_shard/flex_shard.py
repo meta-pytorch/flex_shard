@@ -582,6 +582,8 @@ def relayout_bucket(
     )
     new_storage._requires_gradient_sync = bucket_storage._requires_gradient_sync
     new_storage._reshard_after_backward = bucket_storage._reshard_after_backward
+    new_storage._manual_reshard = bucket_storage._manual_reshard
+    new_storage._defer_gradient_reduction = bucket_storage._defer_gradient_reduction
     new_storage.copy_params_from(named_full_params)
     new_storage.install_sharded_params(device)
     for storage in storages:

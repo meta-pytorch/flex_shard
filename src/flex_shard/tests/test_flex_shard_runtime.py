@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import copy
 import dataclasses
 import gc
@@ -182,6 +183,102 @@ def _chunked_loss_backward(
         head_storage.set_reshard_after_backward(reshard_after_backward)
         head_storage.reshard()
     hidden.backward(torch.cat([chunk.grad for chunk in chunks]))
+
+
+class _TiedChunkedHeadNet(nn.Module):
+    """``_ChunkedHeadNet`` behind an embedding whose weight the head shares, as
+    in torchtitan's decoders with tied weights."""
+
+    def __init__(self, dim: int, vocab: int) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(vocab, dim)
+        self.layer = nn.Linear(dim, dim)
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, vocab, bias=False)
+        self.head.weight = self.embed.weight
+        self.skip_head = False
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        h = self.norm(self.layer(self.embed(tokens)))
+        return h if self.skip_head else self.head(h)
+
+
+def _chunked_loss_with_overrides(
+    model: nn.Module,
+    x: torch.Tensor,
+    targets: torch.Tensor,
+    num_chunks: int,
+    head_storage=None,
+    *,
+    reduce_at_last_chunk: bool = False,
+    after_chunk=None,
+) -> None:
+    """``_chunked_loss_backward`` as torchtitan's ChunkedLossWrapper runs it
+    on FSDP2's overrides (pytorch/torchtitan#5946), on ``head_storage``: the
+    bucket stays gathered across the chunks, whose backwards keep the head's
+    grads for the model's backward to reduce-scatter. With
+    ``reduce_at_last_chunk``, the last chunk's backward reduce-scatters them,
+    as FSDP2 does under torchtitan's chunked loss today. Without grad, the
+    forwards run only; when the hidden states need no grad (a frozen decoder),
+    the overrides end before the last chunk's backward, which finishes the
+    step. Without ``head_storage``, for an unsharded reference, the same calls
+    run without overrides."""
+    model.skip_head = True
+    hidden = model(x)
+    run_backward = torch.is_grad_enabled()
+    outer_backward = hidden.requires_grad
+    chunks = [
+        chunk.detach().requires_grad_(outer_backward)
+        for chunk in hidden.chunk(num_chunks)
+    ]
+
+    def release_head():
+        head_storage.set_partial_backward(False)
+        head_storage.set_defer_gradient_reduction(False)
+        head_storage.set_manual_reshard(False)
+
+    if head_storage is not None:
+        head_storage.set_manual_reshard(True)
+        if run_backward:
+            head_storage.set_defer_gradient_reduction(True)
+            head_storage.set_partial_backward(True)
+        head_storage.unshard()
+    for idx, (chunk, target) in enumerate(
+        zip(chunks, targets.chunk(num_chunks), strict=True)
+    ):
+        loss = F.cross_entropy(model.head(chunk), target, reduction="sum")
+        if run_backward:
+            if head_storage is not None and idx == num_chunks - 1:
+                if not outer_backward:
+                    release_head()
+                elif reduce_at_last_chunk:
+                    head_storage.set_defer_gradient_reduction(False)
+            loss.backward()
+        if after_chunk is not None:
+            after_chunk(idx)
+    if head_storage is not None:
+        release_head()
+        if not run_backward:
+            head_storage.reshard()
+    if outer_backward:
+        hidden.backward(torch.cat([chunk.grad for chunk in chunks]))
+
+
+@contextlib.contextmanager
+def _count_collectives(buckets):
+    """For each bucket, mocks wrapping its ``begin_unshard`` and
+    ``reduce_grads``: one all-gather and one reduce-scatter each, which a
+    1-rank mesh skips."""
+    with contextlib.ExitStack() as stack:
+        yield [
+            tuple(
+                stack.enter_context(
+                    patch.object(bucket, name, wraps=getattr(bucket, name))
+                )
+                for name in ("begin_unshard", "reduce_grads")
+            )
+            for bucket in buckets
+        ]
 
 
 class _TiedNet(nn.Module):
@@ -871,6 +968,319 @@ class TestFlexShardEagerRuntime(TestCase):
             finally:
                 gc.enable()
             self.assertEqual(allocated[1], allocated[2])
+
+    def _head_model(
+        self,
+        mesh,
+        *,
+        tied=False,
+        head_alone=False,
+        head_reshard_after_forward=False,
+        layer_reshard_after_forward=False,
+    ):
+        """A chunked-head net, its unsharded reference, and its layer and head
+        buckets, grouped as torchtitan groups them: the head's bucket also
+        holds the norm, and the embedding when tied. With ``head_alone``, the
+        head has a bucket of its own, which reduce-scatters every param, with
+        zeros for missing grads."""
+        torch.manual_seed(0)
+        model = _TiedChunkedHeadNet(8, 16) if tied else _ChunkedHeadNet(8, 16)
+        reference = copy.deepcopy(model).cuda()
+        head_patterns = ["embed", "norm", "head"] if tied else ["norm", "head"]
+        layer = _bucket(
+            ["layer"], mesh, reshard_after_forward=layer_reshard_after_forward
+        )
+        head = _bucket(
+            head_patterns, mesh, reshard_after_forward=head_reshard_after_forward
+        )
+        flex_shard(
+            model,
+            buckets=(
+                [
+                    layer,
+                    _bucket(["norm"], mesh, False),
+                    dataclasses.replace(head, patterns=["head"]),
+                ]
+                if head_alone
+                else [layer, dataclasses.replace(head, fsdp2_compatible=True)]
+            ),
+        )
+        buckets = _buckets(model)
+        return model, reference, buckets[0], buckets[-1]
+
+    def _assert_grads_match(self, model, reference):
+        for (fqn, param), ref_param in zip(
+            model.named_parameters(), reference.parameters(), strict=True
+        ):
+            if ref_param.grad is None:
+                self.assertIsNone(param.grad, msg=fqn)
+            else:
+                torch.testing.assert_close(param.grad, ref_param.grad, msg=fqn)
+
+    def test_chunked_head_overrides(self):
+        # torchtitan's chunked loss on FSDP2's overrides, on the head's bucket,
+        # which also holds the norm (and the embedding, when tied): it stays
+        # gathered from the model's forward, or the explicit unshard, through
+        # the norm's backward. The chunks' backwards keep the head's grads on
+        # the unsharded params and leave every bucket as it was: no reshard,
+        # trigger, prefetch (here, of the layer's bucket, which follows the
+        # tied bucket in forward) or learned order. The norm's backward then
+        # reduce-scatters the head's grads with the norm's, once; with tied
+        # weights, the end of backward does, with the embedding's. Reducing at
+        # the last chunk instead, as FSDP2 does under torchtitan's chunked loss
+        # today, adds one reduce-scatter. A head alone in its bucket runs whole
+        # forwards whose backwards end by finishing only it, and its
+        # post-backward at the last chunk is its only reduce-scatter. Grads
+        # match an unsharded reference.
+        num_chunks = 3
+        for tied, head_alone, head_reshard_after_forward, reduce_at_last_chunk in (
+            (False, False, False, False),
+            (False, False, True, True),
+            (True, False, False, False),
+            (False, True, False, True),
+        ):
+            with (
+                self.subTest(
+                    tied=tied,
+                    head_alone=head_alone,
+                    head_reshard_after_forward=head_reshard_after_forward,
+                    reduce_at_last_chunk=reduce_at_last_chunk,
+                ),
+                single_rank_cuda_mesh() as mesh,
+            ):
+                model, reference, layer_bucket, head_bucket = self._head_model(
+                    mesh,
+                    tied=tied,
+                    head_alone=head_alone,
+                    head_reshard_after_forward=head_reshard_after_forward,
+                    layer_reshard_after_forward=tied,
+                )
+                head_storage = head_bucket.bucket_storage
+                head_shard = model.head.weight
+                context = head_bucket.context
+                optim = torch.optim.SGD(model.parameters(), lr=0.1)
+                ref_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
+                for _ in range(2):
+                    optim.zero_grad()
+                    ref_optim.zero_grad()
+                    x = (
+                        torch.randint(16, (6,), device="cuda")
+                        if tied
+                        else torch.randn(6, 8, device="cuda")
+                    )
+                    targets = torch.randint(16, (6,), device="cuda")
+                    observed = []
+
+                    def after_chunk(idx):
+                        observed.append(
+                            (
+                                layer_bucket.is_unsharded,
+                                layer_bucket.backward_calls,
+                                layer_bucket.input_triggers_run,
+                                head_bucket.is_unsharded,
+                                head_bucket.backward_calls,
+                                head_bucket.group_pass,
+                                len(context.post_forward_order),
+                                len(context.pending_unshards),
+                                head_shard.grad is not None,
+                            )
+                        )
+
+                    with _count_collectives([layer_bucket, head_bucket]) as (
+                        (layer_gathers, layer_reduces),
+                        (head_gathers, head_reduces),
+                    ):
+                        _chunked_loss_with_overrides(
+                            model,
+                            x,
+                            targets,
+                            num_chunks,
+                            head_storage,
+                            reduce_at_last_chunk=reduce_at_last_chunk,
+                            after_chunk=after_chunk,
+                        )
+                    _chunked_loss_with_overrides(reference, x, targets, num_chunks)
+                    per_chunk = (not tied, 1, 0, True, int(not head_alone), None)
+                    per_chunk += (3 if head_alone else 2, 0)
+                    self.assertEqual(
+                        observed,
+                        [(*per_chunk, False)] * (num_chunks - 1)
+                        + [(*per_chunk, reduce_at_last_chunk)],
+                    )
+                    self.assertEqual(
+                        (head_gathers.call_count, head_reduces.call_count),
+                        (
+                            2 if head_reshard_after_forward else 1,
+                            2 if reduce_at_last_chunk and not head_alone else 1,
+                        ),
+                    )
+                    self.assertEqual(
+                        (layer_gathers.call_count, layer_reduces.call_count),
+                        (2 if tied else 1, 1),
+                    )
+                    self.assertFalse(head_bucket.is_unsharded)
+                    self._assert_grads_match(model, reference)
+                    optim.step()
+                    ref_optim.step()
+
+    def test_chunked_head_without_grad_then_training(self):
+        # Without grad (validation), each call of the head completes the
+        # forward pass it opens, so it leaves nothing open; it reshards, unless
+        # set_manual_reshard keeps the bucket gathered across the calls until
+        # reshard(). A pass left open would make the next training forward's
+        # norm join it, without a post-backward trigger, so the bucket would
+        # keep its params and the head's grads until the end of the backward.
+        num_chunks = 3
+        with single_rank_cuda_mesh() as mesh:
+            model, reference, layer_bucket, head_bucket = self._head_model(mesh)
+            head_storage = head_bucket.bucket_storage
+            x = torch.randn(6, 8, device="cuda")
+            targets = torch.randint(16, (6,), device="cuda")
+            # The forward without grad reshards after the norm, so the calls
+            # gather again: each one, or once, before them.
+            for storage, gathers in ((None, 1 + num_chunks), (head_storage, 2)):
+                with (
+                    torch.no_grad(),
+                    _count_collectives([head_bucket]) as (
+                        (head_gathers, head_reduces),
+                    ),
+                ):
+                    _chunked_loss_with_overrides(model, x, targets, num_chunks, storage)
+                self.assertFalse(head_bucket.is_unsharded)
+                self.assertIsNone(head_bucket.group_pass)
+                self.assertEqual(head_bucket.modules_to_run, set())
+                self.assertEqual(head_bucket.backward_calls, 0)
+                self.assertEqual(
+                    (head_gathers.call_count, head_reduces.call_count), (gathers, 0)
+                )
+
+            # The layer's reduce-scatter runs after the norm's backward, by
+            # which point the norm's trigger has finished the head's bucket.
+            head_resharded_at_layer_reduce = []
+            reduce_grads = layer_bucket.reduce_grads
+
+            def layer_reduce(*args, **kwargs):
+                head_resharded_at_layer_reduce.append(not head_bucket.is_unsharded)
+                return reduce_grads(*args, **kwargs)
+
+            with patch.object(layer_bucket, "reduce_grads", side_effect=layer_reduce):
+                _chunked_loss_with_overrides(
+                    model, x, targets, num_chunks, head_storage
+                )
+            _chunked_loss_with_overrides(reference, x, targets, num_chunks)
+            self.assertEqual(head_resharded_at_layer_reduce, [True])
+            self._assert_grads_match(model, reference)
+
+    def test_chunked_head_overrides_with_frozen_decoder(self):
+        # A frozen decoder under a trainable head: the chunks need no grad, so
+        # each call completes its forward pass, and its backward re-gathers
+        # the bucket and finishes it at its end, only it, under
+        # set_partial_backward, keeping its grads. The overrides end before
+        # the last chunk's backward, which reduce-scatters the head's grads,
+        # once, and reshards. A call with grad whose backward never runs, e.g.
+        # for metrics, doesn't keep the chunks' calls from completing.
+        num_chunks = 3
+        with single_rank_cuda_mesh() as mesh:
+            model, reference, _, head_bucket = self._head_model(mesh)
+            head_storage = head_bucket.bucket_storage
+            head_shard = model.head.weight
+            for module in (model, reference):
+                module.layer.requires_grad_(False)
+                module.norm.requires_grad_(False)
+            for _ in range(2):
+                model.zero_grad()
+                reference.zero_grad()
+                x = torch.randn(6, 8, device="cuda")
+                targets = torch.randint(16, (6,), device="cuda")
+                observed = []
+
+                def after_chunk(idx):
+                    observed.append(
+                        (
+                            head_bucket.is_unsharded,
+                            head_bucket.backward_calls,
+                            head_shard.grad is not None,
+                        )
+                    )
+
+                with _count_collectives([head_bucket]) as (
+                    (head_gathers, head_reduces),
+                ):
+                    model.head(x)
+                    _chunked_loss_with_overrides(
+                        model,
+                        x,
+                        targets,
+                        num_chunks,
+                        head_storage,
+                        after_chunk=after_chunk,
+                    )
+                _chunked_loss_with_overrides(reference, x, targets, num_chunks)
+                self.assertEqual(
+                    observed,
+                    [(True, 0, False)] * (num_chunks - 1) + [(False, 0, True)],
+                )
+                # The metrics call's, and the explicit unshard's, after the
+                # frozen norm's forward reshards.
+                self.assertEqual(
+                    (head_gathers.call_count, head_reduces.call_count), (2, 1)
+                )
+                self._assert_grads_match(model, reference)
+
+    def test_bucket_override_errors(self):
+        # As FSDP2's: enabling an override twice raises, and so do a backward
+        # that finishes the step with one on, a backward that leaves the scope
+        # of set_partial_backward, and a forward after a backward in the scope
+        # that no full backward followed. Each error leaves FlexShard's state
+        # undefined, so each needs its own model.
+        with single_rank_cuda_mesh() as mesh:
+            x = torch.randn(6, 8, device="cuda")
+            model, _, _, head_bucket = self._head_model(mesh)
+            storage = head_bucket.bucket_storage
+            for setter in (
+                storage.set_manual_reshard,
+                storage.set_defer_gradient_reduction,
+                storage.set_partial_backward,
+            ):
+                setter(True)
+                with self.assertRaisesRegex(RuntimeError, "already enabled"):
+                    setter(True)
+                setter(False)
+            storage.set_manual_reshard(True)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"automatic backward finalization cannot run while "
+                r"set_manual_reshard\(True\)",
+            ):
+                model(x).sum().backward()
+        with single_rank_cuda_mesh() as mesh:
+            x = torch.randn(6, 8, device="cuda")
+            model, _, _, head_bucket = self._head_model(mesh)
+            model.skip_head = True
+            hidden = model(x)
+            head_bucket.bucket_storage.set_partial_backward(True)
+            # Not detached: the backward goes on into the layer's bucket.
+            with self.assertRaisesRegex(RuntimeError, "outside the scope"):
+                model.head(hidden).sum().backward()
+        with single_rank_cuda_mesh() as mesh:
+            x = torch.randn(6, 8, device="cuda")
+            model, _, _, head_bucket = self._head_model(mesh)
+            model.requires_grad_(False)
+            model.head.requires_grad_(True)
+            storage = head_bucket.bucket_storage
+            model.skip_head = True
+            hidden = model(x)
+            storage.set_manual_reshard(True)
+            storage.set_defer_gradient_reduction(True)
+            storage.set_partial_backward(True)
+            # A frozen decoder's only chunk, with the overrides still on: no
+            # backward reduces the head's grads.
+            model.head(hidden).sum().backward()
+            storage.set_partial_backward(False)
+            storage.set_defer_gradient_reduction(False)
+            storage.set_manual_reshard(False)
+            with self.assertRaisesRegex(RuntimeError, "no full backward followed"):
+                model(x)
 
     def test_shard_unshard_buffers(self):
         # On a 1-rank mesh Shard skips the all-gather, as FSDP2 does: the only

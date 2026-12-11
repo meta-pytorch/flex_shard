@@ -389,6 +389,9 @@ class ShardedBucketStorage:
         # See set_requires_gradient_sync and set_reshard_after_backward.
         self._requires_gradient_sync = True
         self._reshard_after_backward = True
+        # See set_manual_reshard and set_defer_gradient_reduction.
+        self._manual_reshard = False
+        self._defer_gradient_reduction = False
         # See set_separate_reduce_scatter_group.
         self._reduce_mesh: DeviceMesh | None = None
         # See set_buckets_to_forward_prefetch and set_buckets_to_backward_prefetch.
@@ -913,6 +916,86 @@ class ShardedBucketStorage:
         context.release_pending_unshard(bucket)
         if bucket.is_unsharded:
             bucket.reshard()
+
+    def set_manual_reshard(self, enabled: bool) -> None:
+        """Keep this bucket gathered until ``reshard()``, like FSDP2's
+        ``set_manual_reshard`` on its group, without changing its reshard
+        settings.
+
+        While enabled, only ``reshard()`` (or ``FlexShardModule.reshard()``)
+        reshards the bucket: reshard-after-forward, a forward without grad, a
+        backward without gradient sync under ``reshard_after_backward``, and a
+        syncing backward, which otherwise always reshards, leave it gathered.
+        With torchtitan's chunked loss, for example, the output projection
+        stays gathered across the chunks and for the norm's backward after
+        them. Disabling it reshards nothing; the bucket's next post-backward,
+        the end of the step's backward, or ``reshard()`` does. Enabling it
+        while enabled raises, to catch nesting; disabling is idempotent.
+        Disable it before the step's last backward: one that finishes the
+        step with it on raises, as does ``finalize_backward()``, and after one
+        under ``set_partial_backward(True)``, the next forward with grad
+        raises. Eager only.
+        """
+        if enabled and self._manual_reshard:
+            raise RuntimeError(
+                "FlexShard: set_manual_reshard(True) is already enabled on this "
+                "bucket; call set_manual_reshard(False) first."
+            )
+        self._manual_reshard = enabled
+
+    def set_defer_gradient_reduction(self, enabled: bool) -> None:
+        """Keep this bucket's grads instead of reduce-scattering them, like
+        FSDP2's ``set_defer_gradient_reduction`` on its group, without
+        changing ``set_requires_gradient_sync``.
+
+        While enabled, backwards keep the bucket's grads on its unsharded
+        params, as without gradient sync. Once disabled, the bucket's next
+        post-backward with gradient sync on reduce-scatters them with its own,
+        in one reduce-scatter, or the end of that backward does if it doesn't
+        use the bucket. With torchtitan's chunked loss, for example, the chunks
+        accumulate the output projection's grads, and the norm's backward
+        reduce-scatters them with the norm's. Disabling it before the last
+        chunk's backward instead reduce-scatters the projection's grads there,
+        as FSDP2 does under torchtitan's chunked loss today. Disabling it
+        reduces nothing. Enabling it while enabled raises; disabling is
+        idempotent. Disable it before the step's last backward: one that finishes the
+        step with it on raises, as does ``finalize_backward()``, and after one
+        under ``set_partial_backward(True)``, the next forward with grad
+        raises. Eager only.
+        """
+        if enabled and self._defer_gradient_reduction:
+            raise RuntimeError(
+                "FlexShard: set_defer_gradient_reduction(True) is already enabled "
+                "on this bucket; call set_defer_gradient_reduction(False) first."
+            )
+        self._defer_gradient_reduction = enabled
+
+    def set_partial_backward(self, enabled: bool) -> None:
+        """Scope backwards to this bucket, like FSDP2's ``set_partial_backward``
+        on its module.
+
+        While enabled, a backward through this bucket's modules alone, e.g.
+        the output projection's on a detached chunk of hidden states, finishes
+        and prefetches no other bucket, and calls of the bucket's modules
+        prefetch none either; a backward that reaches another bucket raises.
+        With ``set_defer_gradient_reduction`` and ``set_manual_reshard``, the
+        bucket then stays gathered with its grads across such backwards, for a
+        later backward through the rest of the model. Several buckets may be
+        scoped at once. Enabling it while enabled raises; disabling is
+        idempotent. Call it outside backward. Disable it before the step's
+        last backward, e.g. before the last chunk's with a frozen decoder:
+        otherwise the next forward with grad raises, since no backward
+        finished the step, and ``finalize_backward()`` raises while it's on.
+        Eager only.
+        """
+        context, bucket = self._runtime()
+        context.check_outside_backward("set_partial_backward")
+        if enabled and bucket.in_partial_backward:
+            raise RuntimeError(
+                "FlexShard: set_partial_backward(True) is already enabled on this "
+                "bucket; call set_partial_backward(False) first."
+            )
+        bucket.in_partial_backward = enabled
 
     def _runtime(self) -> tuple[BucketCommContext, BucketRuntime]:
         """This bucket's communication context and runtime, which exist once
