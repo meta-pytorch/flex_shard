@@ -253,6 +253,26 @@ class SyncUnshardResult(UnshardHandle):
 
 
 @dataclass
+class InPlaceUnshardResult(UnshardHandle):
+    """The unshard of a bucket whose full params view its local shards in
+    place (see ``PlacementUnshardResult.persistent_buffers``): nothing to
+    gather, so it finishes into the same persistent buffers."""
+
+    persistent_buffers: list[torch.Tensor]
+
+    def finish(self) -> PlacementUnshardResult:
+        return PlacementUnshardResult(
+            full_params=[], persistent_buffers=list(self.persistent_buffers)
+        )
+
+    def wait(self) -> None:
+        return
+
+    def release_buffers(self) -> None:
+        return
+
+
+@dataclass
 class AsyncUnshardResult(UnshardHandle):
     """State needed to finish an async unshard launched on a side stream."""
 

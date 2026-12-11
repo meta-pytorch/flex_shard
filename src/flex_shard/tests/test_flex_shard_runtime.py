@@ -318,6 +318,11 @@ def _bucket(patterns, mesh, reshard_after_forward, placement_fn=per_param_placem
     )
 
 
+def _mixed_shard0_placements(named_params, mesh):
+    mixed = MixedBucketPlacement({})
+    return {fqn: (mixed.shard0,) for fqn, _ in named_params}
+
+
 def _buckets(model: nn.Module):
     return [
         bucket
@@ -570,7 +575,17 @@ class TestFlexShardEagerRuntime(TestCase):
         with torch.inference_mode():  # the first unshard runs in inference mode
             model(x)
         persistent = [param for bucket in buckets for param in bucket.unsharded_params]
-        buffers = [buffer for bucket in buckets for buffer in bucket.persistent_buffers]
+        # On one rank, the Shard and BucketedBlockShard buckets' full params view
+        # their local shards in place, which reshard keeps; the head's mixed
+        # bucket copies them into persistent buffers, which it frees.
+        self.assertEqual(
+            [bucket.full_params_view_local_shards for bucket in buckets],
+            [True, True, False],
+        )
+        local_shard_buffers = [
+            buffer for bucket in buckets[:2] for buffer in bucket.persistent_buffers
+        ]
+        buffers = buckets[2].persistent_buffers
         optim = torch.optim.SGD(model.parameters(), lr=0.1)
         ref_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
         for step in range(3):
@@ -613,6 +628,9 @@ class TestFlexShardEagerRuntime(TestCase):
                 )
             )
             self.assertTrue(all(b.untyped_storage().size() == 0 for b in buffers))
+            self.assertTrue(
+                all(b.untyped_storage().size() > 0 for b in local_shard_buffers)
+            )
         self.assertEqual(head_resharded, [True] * 3)
         self.assertTrue(all(weight is persistent[0] for weight in seen_weights))
         self.assertEqual(persistent[0].custom_tag, "kept")
@@ -1331,13 +1349,17 @@ class TestFlexShardEagerRuntime(TestCase):
     def test_released_refill_frees_storage(self):
         # A prefetch that refills a bucket's persistent storage, which begin
         # re-allocates, and is then released unused frees that storage; later
-        # steps still match.
+        # steps still match. Mixed buckets copy their 1-rank local shards into
+        # persistent buffers (Shard's would view them in place, with no refill).
         with single_rank_cuda_mesh() as mesh:
             model = _SkipNet(8)
             reference = copy.deepcopy(model).cuda()
             flex_shard(
                 model,
-                buckets=[_bucket([f"layers.{idx}.*"], mesh, True) for idx in range(3)],
+                buckets=[
+                    _bucket([f"layers.{idx}.*"], mesh, True, _mixed_shard0_placements)
+                    for idx in range(3)
+                ],
             )
             buckets = _buckets(model)
             optim = torch.optim.SGD(model.parameters(), lr=0.1)

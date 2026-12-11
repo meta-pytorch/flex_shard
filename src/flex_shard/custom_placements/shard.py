@@ -34,7 +34,12 @@ from ..flex_shard.utils import (
     _record_function_if_eager,
     is_graph_tracing,
 )
-from .utils import foreach_copy_, reduce_grads_on_one_rank, reduce_scatter_grads
+from .utils import (
+    foreach_copy_,
+    reduce_grads_on_one_rank,
+    reduce_scatter_grads,
+    view_outside_inference_mode,
+)
 
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
@@ -418,8 +423,32 @@ class Shard(Placement):
                 "Expected Shard._UnshardState, "
                 f"got {type(prepared.placement_state).__name__}"
             )
+        state = prepared.placement_state
+        local_storage = prepared.buffers[0]
+        if (
+            state.local_copy_out
+            and prepared.persistent
+            and prepared.persistent_buffers is None
+            and local_storage.dtype == state.infos[0].unsharded_dtype
+        ):
+            # On one rank with no cast the local shards are the full params:
+            # view them in place, with no second copy (see
+            # PlacementUnshardResult.persistent_buffers).
+            padded_full_params = list(
+                view_outside_inference_mode(local_storage).split(
+                    list(state.padded_layout.padded_local_numels)
+                )
+            )
+            return PlacementUnshardResult(
+                full_params=[
+                    padded[: info.global_numel].view(info.global_shape)
+                    for padded, info in zip(
+                        padded_full_params, state.infos, strict=True
+                    )
+                ],
+                persistent_buffers=padded_full_params,
+            )
         with _record_copy_out_if_eager():
-            state = prepared.placement_state
             full_params, padded_full_params = self._copy_out_unshard(
                 prepared.buffers[0 if state.local_copy_out else 1],
                 state.infos,

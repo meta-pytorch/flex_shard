@@ -35,6 +35,20 @@ def foreach_copy_(
     torch._foreach_copy_(dst_tensors, src_tensors)
 
 
+def view_outside_inference_mode(tensor: torch.Tensor) -> torch.Tensor:
+    """A view of ``tensor``'s memory that is a normal tensor even if ``tensor``
+    was made in inference mode: full params that view the local shards' storage
+    in place (see ``PlacementUnshardResult.persistent_buffers``) must still
+    train after a first unshard under ``torch.inference_mode()``."""
+    with torch.inference_mode(False):
+        return torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+            tensor.untyped_storage(),
+            tensor.storage_offset(),
+            tensor.size(),
+            tensor.stride(),
+        )
+
+
 def copy_tensor_to_dtype(
     tensor: torch.Tensor,
     dtype: torch.dtype,

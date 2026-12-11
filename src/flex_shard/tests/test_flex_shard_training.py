@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import copy
 import dataclasses
 import weakref
@@ -1655,6 +1656,101 @@ class TestFlexShardTraining(FSDPTest):
             model.unshard(async_op=True).wait()
             check_unsharded_params()
             model.reshard()
+
+    @skip_if_lt_x_gpu(2)
+    def test_single_rank_bucket_full_params_view_local_shards(self):
+        # On a 1-rank mesh with no cast, e.g. routed experts whose
+        # expert-parallel degree equals the data-parallel one, the local shards
+        # are the full params: the unsharded params view their storage in
+        # place, so the bucket holds its parameters once, and no all-gather or
+        # copy runs. Reshard keeps that storage, and the optimizer's in-place
+        # updates of the local shards reach the unsharded params, so training
+        # matches an unsharded model bitwise.
+        mesh = init_device_mesh(
+            device_type.type, (self.world_size, 1), mesh_dim_names=("dp", "edp")
+        )["edp"]
+        placement_fns = {
+            "shard": per_param_placements,
+            "bucketed_block": make_bucketed_block_placement_fn(
+                dims=(0,), blocks_per_rank=(1,)
+            ),
+            "owned": make_bucketed_owned_full_param_placement_fn(),
+        }
+        no_gather = {
+            name: mock.patch.object(
+                dist, name, side_effect=AssertionError(f"{name} on a 1-rank mesh")
+            )
+            for name in ("all_gather_into_tensor", "all_gather_single", "all_gather")
+        }
+        for name, placement_fn in placement_fns.items():
+            for reshard_after_forward in (False, True):
+                with self.subTest(
+                    placement=name, reshard_after_forward=reshard_after_forward
+                ):
+                    torch.manual_seed(0)
+                    model = torch.nn.Sequential(
+                        torch.nn.Linear(8, 8), torch.nn.ReLU(), torch.nn.Linear(8, 6)
+                    ).to(device_type)
+                    reference = copy.deepcopy(model)
+                    flex_shard(
+                        model,
+                        buckets=[
+                            BucketSpec(
+                                [pattern],
+                                placement_fn=placement_fn,
+                                mesh=mesh,
+                                reshard_after_forward=reshard_after_forward,
+                            )
+                            for pattern in ("0.*", "2.*")
+                        ],
+                    )
+                    local_storages = {
+                        param.untyped_storage().data_ptr()
+                        for param in model.parameters()
+                    }
+                    unsharded_storages = set()
+
+                    def record_unsharded_storages(module, args):
+                        unsharded_storages.update(
+                            param.untyped_storage().data_ptr()
+                            for param in module.parameters()
+                        )
+
+                    hooks = [
+                        model[index].register_forward_pre_hook(
+                            record_unsharded_storages
+                        )
+                        for index in (0, 2)
+                    ]
+                    optim = torch.optim.SGD(model.parameters(), lr=0.1)
+                    reference_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
+                    x = torch.randn(4, 8, device=device_type)
+                    with contextlib.ExitStack() as stack:
+                        for patch in no_gather.values():
+                            stack.enter_context(patch)
+                        for _ in range(3):
+                            loss = model(x).square().sum()
+                            loss.backward()
+                            optim.step()
+                            optim.zero_grad()
+                            reference_loss = reference(x).square().sum()
+                            reference_loss.backward()
+                            reference_optim.step()
+                            reference_optim.zero_grad()
+                            self.assertEqual(loss, reference_loss, atol=0, rtol=0)
+                    for hook in hooks:
+                        hook.remove()
+                    self.assertTrue(unsharded_storages)
+                    self.assertLessEqual(unsharded_storages, local_storages)
+                    for param, reference_param in zip(
+                        model.parameters(), reference.parameters(), strict=True
+                    ):
+                        self.assertEqual(
+                            param.view(reference_param.shape),
+                            reference_param,
+                            atol=0,
+                            rtol=0,
+                        )
 
     @skip_if_lt_x_gpu(2)
     def test_shard_all_gathers_in_place(self):

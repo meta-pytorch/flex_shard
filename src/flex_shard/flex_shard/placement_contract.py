@@ -408,6 +408,9 @@ class PlacementPreparedUnshard:
     them. A placement whose finish alone writes them
     (``Placement.refills_persistent_buffers_in_finish``) gets their storage
     re-allocated right before finish instead.
+    A first persistent unshard that would only copy the local shards as they
+    are, as on a 1-rank mesh, may instead back the full params with the local
+    shards' own storage (see ``PlacementUnshardResult.persistent_buffers``).
     Eager unshards are persistent. During graph capture they are not, and the
     full params may view gathered buffers whose lifetime the traced graph owns.
     """
@@ -451,6 +454,14 @@ class PlacementUnshardResult:
     unsharded inner tensors. A refill may return no ``full_params``: the caller
     keeps the full params from the first unshard, which view those buffers, as
     FSDP2 builds its unsharded parameters only at the first all-gather.
+
+    A first unshard whose full params are the local shards as they are (a
+    1-rank mesh, with no cast) may return views of the local shards' storage
+    as its ``persistent_buffers``, so the bucket holds its parameters once.
+    The caller then keeps that storage: it never frees or refills it and runs
+    no further unshard for the bucket, since the optimizer's in-place updates
+    of the local shards already reach the full params. A first unshard
+    returns either such views only or fresh buffers only.
     """
 
     full_params: list[torch.Tensor]

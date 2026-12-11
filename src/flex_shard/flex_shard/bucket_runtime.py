@@ -27,6 +27,7 @@ from .bucket_comm import (
     begin_explicit_bucket_unshard,
     begin_bucket_unshard,
     begin_reduce_grad,
+    InPlaceUnshardResult,
     ReduceGradHandle,
     UnshardHandle,
 )
@@ -721,6 +722,10 @@ class BucketRuntime:
     unsharded_params: list[nn.Parameter] | None = field(default=None, repr=False)
     persistent_buffers: list[torch.Tensor] = field(default_factory=list, repr=False)
     persistent_buffer_nbytes: list[int] = field(default_factory=list)
+    # Whether the persistent buffers are the local shards' own storage (see
+    # PlacementUnshardResult.persistent_buffers), e.g. on a 1-rank mesh: the
+    # bucket then keeps them across reshards and runs no unshard.
+    full_params_view_local_shards: bool = False
     # With BucketSpec.fsdp2_compatible: bucket_params indices in FSDP2's
     # reduce-scatter order, grouped by sharded grad dtype. Set at the first
     # syncing backward, as FSDP2 caches it at lazy init.
@@ -783,8 +788,15 @@ class BucketRuntime:
         """Re-read the local-shard params after their module slots changed.
 
         ``to_empty()`` re-installs them; FSDP2 re-reads them the same way in
-        ``reset_sharded_param()``.
+        ``reset_sharded_param()``. Full params that viewed the old local shards
+        are dropped, to be created again from the new ones at the next unshard.
         """
+        if self.full_params_view_local_shards:
+            assert not self.is_unsharded
+            self.unsharded_params = None
+            self.persistent_buffers = []
+            self.persistent_buffer_nbytes = []
+            self.full_params_view_local_shards = False
         self.bucket_params = [
             replace(
                 bucket_param,
@@ -856,7 +868,12 @@ class BucketRuntime:
         ``finish_unshard`` allocates the storage right before, as FSDP2
         allocates its unsharded parameters at copy-out; otherwise this does,
         before the unshard stream waits on it.
+
+        A bucket whose full params view its local shards in place has nothing
+        to unshard once they exist.
         """
+        if self.full_params_view_local_shards and not is_graph_tracing():
+            return InPlaceUnshardResult(self.persistent_buffers)
         if local_shards is None:
             local_shards = self._local_shards(use_autograd=False)
         persistent_buffers = None
@@ -1032,6 +1049,18 @@ class BucketRuntime:
             persistent_buffer.untyped_storage().size()
             for persistent_buffer in persistent_buffers
         ]
+        local_storages = {
+            _storage_ptr(param) for param in self.sharded_params if param.numel()
+        }
+        views_local_shards = [
+            _storage_ptr(buffer) in local_storages for buffer in persistent_buffers
+        ]
+        if any(views_local_shards) and not all(views_local_shards):
+            raise AssertionError(
+                f"Placement {self.infos[0].placement!r} returned persistent "
+                "buffers of which only some view the local shards."
+            )
+        self.full_params_view_local_shards = all(views_local_shards)
 
     def _sync_requires_grad(self) -> None:
         """Follow the local shards' ``requires_grad``, as FSDP2 does per unshard."""
@@ -1056,7 +1085,10 @@ class BucketRuntime:
 
     def _alloc_persistent_storage(self) -> None:
         """Re-allocate the storage behind the unsharded params for a refill,
-        on the current stream, outside inference mode."""
+        on the current stream, outside inference mode. Local shards the full
+        params view in place always have theirs."""
+        if self.full_params_view_local_shards:
+            return
         with torch.inference_mode(False):
             for persistent_buffer, nbytes in zip(
                 self.persistent_buffers, self.persistent_buffer_nbytes, strict=True
@@ -1068,8 +1100,11 @@ class BucketRuntime:
 
         Consumers of the storage were queued on this stream, which also
         allocated it (a refill's unshard stream writes it only after waiting on
-        this stream), so the caching allocator orders the reuse.
+        this stream), so the caching allocator orders the reuse. Local shards
+        the full params view in place keep theirs.
         """
+        if self.full_params_view_local_shards:
+            return
         for persistent_buffer in self.persistent_buffers:
             _free_storage(persistent_buffer)
 
