@@ -3059,6 +3059,69 @@ class TestFlexShardTraining(FSDPTest):
                 )
 
     @skip_if_lt_x_gpu(2)
+    def test_autograd_adds_in_place_to_pre_backward_hook_grads(self):
+        # A pre-backward hook that allocates the grads in the accumulation
+        # dtype, as Megatron-LM's wrapper does, starts them before autograd
+        # reaches the params, so autograd adds the bf16 gradients into the
+        # fp32 grads in place, from the first backward without sync on,
+        # instead of upcasting each into a new fp32 tensor.
+        mesh = init_device_mesh(
+            device_type.type,
+            (self.world_size,),
+            mesh_dim_names=("fsdp",),
+        )
+        bf16, fp32 = torch.bfloat16, torch.float32
+        incoming = []
+        handles = []
+
+        def alloc_grads(named_params):
+            for _, param in named_params:
+                if param.grad is None:
+                    param.grad = torch.zeros(
+                        param.shape, dtype=fp32, device=param.device
+                    )
+                handles.append(
+                    param.register_hook(lambda grad: incoming.append(grad.dtype))
+                )
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(8, 8, device=device_type, dtype=bf16),
+            torch.nn.ReLU(),
+            torch.nn.Linear(8, 8, device=device_type, dtype=bf16),
+        )
+        reference = copy.deepcopy(model)
+        for param in (*model.parameters(), *reference.parameters()):
+            param.grad_dtype = fp32
+        flex_shard(
+            model,
+            buckets=[
+                BucketSpec(
+                    [f"{idx}.*"],
+                    placement_fn=per_param_placements,
+                    mesh=mesh,
+                    mp_policy=MixedPrecisionPolicy(reduce_dtype=fp32),
+                    reshard_after_forward=False,
+                    pre_backward_hook=alloc_grads,
+                )
+                for idx in (0, 2)
+            ],
+        )
+        torch.manual_seed(1 + self.rank)
+        for idx in range(3):
+            x = torch.randn(4, 8, device=device_type, dtype=bf16)
+            model.set_requires_gradient_sync(idx == 2)
+            model(x).float().sum().backward()
+            reference(x).float().sum().backward()
+            for handle in handles:
+                handle.remove()
+            handles.clear()
+        # Two weights and two biases per backward.
+        self.assertEqual(incoming, [bf16] * 12)
+        _average_reference_grads(reference)
+        check_flex_shard_parity(self, reference, model, self.rank, self.world_size)
+
+    @skip_if_lt_x_gpu(2)
     def test_tied_weights_in_one_bucket(self):
         # Registered tying (output.weight is tok_embeddings.weight), which FSDP2
         # supports within one FSDP group. One bucket holds every name of the

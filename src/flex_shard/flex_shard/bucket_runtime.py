@@ -1168,8 +1168,10 @@ class BucketRuntime:
                 and not self.bucket_storage._defer_post_backward
             ):
                 self._post_backward(reshard=False)
-            self._set_unsharded_grad_dtypes(defer_upcast=True)
+            # The hook first: grads it allocates are kept grads, which autograd
+            # adds into in place.
             self._run_pre_backward_hook()
+            self._set_unsharded_grad_dtypes(defer_upcast=True)
             self._prefetch(forward=False)
 
     def _run_pre_backward_hook(self) -> None:
@@ -1229,7 +1231,9 @@ class BucketRuntime:
         bucket reshards, so the accumulation across backwards stays wider. As
         FSDP2 does for grads it reduces outside data parallelism, a param with
         a partial-grad group keeps autograd's upcast, so its all-reduce runs in
-        the wider dtype too.
+        the wider dtype too. Grads the bucket's pre_backward_hook allocated
+        count as kept: without the deferral, autograd would upcast each
+        gradient into a new tensor before adding it to them.
         """
         for bucket_param, param in zip(
             self.bucket_params, self.unsharded_params or [], strict=False
