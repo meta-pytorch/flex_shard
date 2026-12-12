@@ -348,8 +348,10 @@ class FlexShardModule:
         once per optimizer step. Until then,
         ``module.parameters()`` returns their unsharded params. Unlike FSDP2, a
         syncing backward always reshards, since the optimizer step then
-        changes the local shards. Entries of ``sharded_bucket_storages`` take
-        the same setting per bucket.
+        changes the local shards, but keeps the unsharded params' storage,
+        which the next unshard refills in place, as Megatron DDP keeps its
+        parameter buffer. Entries of ``sharded_bucket_storages`` take the same
+        setting per bucket.
         """
         for bucket_storage in self._bucket_storages(recurse):
             bucket_storage.set_reshard_after_backward(reshard_after_backward)
