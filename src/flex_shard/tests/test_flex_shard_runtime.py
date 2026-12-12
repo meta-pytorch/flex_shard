@@ -19,7 +19,13 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 from torch.testing._internal.common_utils import run_tests, TestCase
 
-from .. import BucketSpec, flex_shard, is_flex_shard_param, MixedPrecisionPolicy
+from .. import (
+    BucketSpec,
+    flex_shard,
+    FlexShardModule,
+    is_flex_shard_param,
+    MixedPrecisionPolicy,
+)
 from ..custom_placements.block_shard import (
     BucketedBlockShard,
     make_bucketed_block_placement_fn,
@@ -30,6 +36,7 @@ from ..flex_shard import bucket_runtime
 from .common import (
     alloc_grads_in_param_layout,
     flex_shard_cuda,
+    reshard_all,
     flex_shard_transformer_model,
     make_transformer_model,
     single_rank_cuda_mesh,
@@ -208,21 +215,23 @@ def _chunked_loss_with_overrides(
     x: torch.Tensor,
     targets: torch.Tensor,
     num_chunks: int,
-    head_storage=None,
+    head=None,
     *,
     reduce_at_last_chunk: bool = False,
     after_chunk=None,
 ) -> None:
     """``_chunked_loss_backward`` as torchtitan's ChunkedLossWrapper runs it
-    on FSDP2's overrides (pytorch/torchtitan#5946), on ``head_storage``: the
-    bucket stays gathered across the chunks, whose backwards keep the head's
+    on FSDP2's overrides (pytorch/torchtitan#5946), on ``head``, the head
+    module, a FlexShardModule whose calls act on its bucket as an
+    FSDPModule's act on its group: the bucket stays gathered across the
+    chunks, whose backwards keep the head's
     grads for the model's backward to reduce-scatter. With
     ``reduce_at_last_chunk``, the last chunk's backward reduce-scatters them,
     as FSDP2 does under torchtitan's chunked loss today. Without grad, the
     forwards run only; when the hidden states need no grad (a frozen decoder),
     the overrides end before the last chunk's backward, which finishes the
-    step. Without ``head_storage``, for an unsharded reference, the same calls
-    run without overrides."""
+    step. Without ``head``, for an unsharded reference, the same calls run
+    without overrides."""
     model.skip_head = True
     hidden = model(x)
     run_backward = torch.is_grad_enabled()
@@ -233,33 +242,33 @@ def _chunked_loss_with_overrides(
     ]
 
     def release_head():
-        head_storage.set_partial_backward(False)
-        head_storage.set_defer_gradient_reduction(False)
-        head_storage.set_manual_reshard(False)
+        head.set_partial_backward(False)
+        head.set_defer_gradient_reduction(False)
+        head.set_manual_reshard(False)
 
-    if head_storage is not None:
-        head_storage.set_manual_reshard(True)
+    if head is not None:
+        head.set_manual_reshard(True)
         if run_backward:
-            head_storage.set_defer_gradient_reduction(True)
-            head_storage.set_partial_backward(True)
-        head_storage.unshard()
+            head.set_defer_gradient_reduction(True)
+            head.set_partial_backward(True)
+        head.unshard()
     for idx, (chunk, target) in enumerate(
         zip(chunks, targets.chunk(num_chunks), strict=True)
     ):
         loss = F.cross_entropy(model.head(chunk), target, reduction="sum")
         if run_backward:
-            if head_storage is not None and idx == num_chunks - 1:
+            if head is not None and idx == num_chunks - 1:
                 if not outer_backward:
                     release_head()
                 elif reduce_at_last_chunk:
-                    head_storage.set_defer_gradient_reduction(False)
+                    head.set_defer_gradient_reduction(False)
             loss.backward()
         if after_chunk is not None:
             after_chunk(idx)
-    if head_storage is not None:
+    if head is not None:
         release_head()
         if not run_backward:
-            head_storage.reshard()
+            head.reshard()
     if outer_backward:
         hidden.backward(torch.cat([chunk.grad for chunk in chunks]))
 
@@ -554,7 +563,7 @@ class TestFlexShardEagerRuntime(TestCase):
         for bucket, hook_module in zip(
             buckets, (model.layers[0], model, model.head), strict=True
         ):
-            self.assertIs(bucket.forward_hook_module(), hook_module)
+            self.assertEqual(bucket.bucket_storage.hook_modules(), [hook_module])
         head_resharded = []
 
         def probe(module, args, output):
@@ -619,7 +628,7 @@ class TestFlexShardEagerRuntime(TestCase):
         with torch.inference_mode():
             torch.testing.assert_close(model(x), reference(x))
         model(x)  # a forward whose backward will not run
-        model.reshard()
+        reshard_all(model)
         self.assertTrue(all(b.untyped_storage().size() == 0 for b in buffers))
 
         # FlexShard does not recover from errors: after a backward that raises
@@ -848,6 +857,87 @@ class TestFlexShardEagerRuntime(TestCase):
             with self.assertRaisesRegex(RuntimeError, "cannot run in backward"):
                 output.sum().backward()
 
+    def test_flex_shard_modules(self):
+        # flex_shard() makes the root and each module a bucket's hooks sit on
+        # FlexShardModules, as fully_shard makes FSDPModules, with one class
+        # per module class. As an FSDPModule's, their unshard() and reshard()
+        # act on their own buckets only, and their setters, with recurse, also
+        # on those of FlexShardModule submodules.
+        with single_rank_cuda_mesh() as mesh:
+            model = nn.Sequential(
+                nn.Sequential(nn.Linear(8, 8), nn.ReLU()),
+                nn.Linear(8, 8),
+                nn.Linear(8, 8),
+                nn.Linear(8, 8),
+            )
+            flex_shard(
+                model,
+                buckets=[
+                    _bucket(patterns, mesh, True)
+                    for patterns in (["0"], ["0.1", "1"], ["2"], ["3.*"])
+                ],
+            )
+            storages = model.sharded_bucket_storages
+            for module, own in (
+                (model, []),
+                (model[0], [storages[0]]),
+                (model[0][1], [storages[1]]),
+                (model[1], [storages[1]]),
+                (model[2], [storages[2]]),
+                # The deepest module containing a parameter pattern's params.
+                (model[3], [storages[3]]),
+            ):
+                self.assertIsInstance(module, FlexShardModule)
+                self.assertEqual(module._bucket_storages(recurse=False), own)
+            self.assertNotIsInstance(model[0][0], FlexShardModule)
+            self.assertEqual(model._bucket_storages(recurse=True), storages)
+            self.assertEqual(model[1].sharded_bucket_storages, [])
+            self.assertIs(type(model[1]), type(model[2]))
+            self.assertIs(type(model[2]), type(model[3]))
+            self.assertEqual(type(model[1]).__name__, "Linear")
+
+            buckets = {id(b.bucket_storage): b for b in _buckets(model)}
+            model.unshard()
+            model[2].unshard()
+            self.assertEqual(
+                [buckets[id(s)].is_unsharded for s in storages],
+                [False, False, True, False],
+            )
+            model[2].reshard()
+            self.assertFalse(buckets[id(storages[2])].is_unsharded)
+
+            model[0].set_reshard_after_forward(False, recurse=False)
+            self.assertEqual(
+                [s.reshard_after_forward for s in storages], [False, True, True, True]
+            )
+            model[0].set_reshard_after_forward(False)
+            self.assertEqual(
+                [s.reshard_after_forward for s in storages], [False, False, True, True]
+            )
+            model.set_reshard_after_forward(False)
+            self.assertEqual([s.reshard_after_forward for s in storages], [False] * 4)
+
+            # Calls for the whole flex_shard() call work from any of them.
+            self.assertIs(model[2].bucket_storage_of(model[3].weight), storages[3])
+            (context,) = model._flex_shard_eager_comm_contexts.values()
+            model[2].set_max_pending_reduce_grads(3)
+            self.assertEqual(context.max_pending_reduce_grads, 3)
+            model[2].set_manual_backward_finalization(True)
+            self.assertTrue(context.manual_backward_finalization)
+
+    def test_flex_shard_module_does_not_keep_the_root_alive(self):
+        # Before materialization, when no runtime hook refers to a bucket, a
+        # FlexShardModule holds its root only weakly.
+        with single_rank_cuda_mesh() as mesh:
+            with torch.device("meta"):
+                model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
+            flex_shard(model, buckets=[_bucket([idx], mesh, True) for idx in "01"])
+            module = model[0]
+            del model
+            gc.collect()
+            with self.assertRaisesRegex(RuntimeError, "no longer exists"):
+                module.reshard()
+
     def test_chunked_head(self):
         # torchtitan's chunked loss with the norm and the head in one bucket:
         # the forward skips the head, so the root's post-forward completes the
@@ -1055,7 +1145,11 @@ class TestFlexShardEagerRuntime(TestCase):
                     head_reshard_after_forward=head_reshard_after_forward,
                     layer_reshard_after_forward=tied,
                 )
-                head_storage = head_bucket.bucket_storage
+                # The head module's calls act on its bucket.
+                self.assertEqual(
+                    model.head._bucket_storages(recurse=False),
+                    [head_bucket.bucket_storage],
+                )
                 head_shard = model.head.weight
                 context = head_bucket.context
                 optim = torch.optim.SGD(model.parameters(), lr=0.1)
@@ -1095,7 +1189,7 @@ class TestFlexShardEagerRuntime(TestCase):
                             x,
                             targets,
                             num_chunks,
-                            head_storage,
+                            model.head,
                             reduce_at_last_chunk=reduce_at_last_chunk,
                             after_chunk=after_chunk,
                         )
@@ -1133,19 +1227,18 @@ class TestFlexShardEagerRuntime(TestCase):
         num_chunks = 3
         with single_rank_cuda_mesh() as mesh:
             model, reference, layer_bucket, head_bucket = self._head_model(mesh)
-            head_storage = head_bucket.bucket_storage
             x = torch.randn(6, 8, device="cuda")
             targets = torch.randint(16, (6,), device="cuda")
             # The forward without grad reshards after the norm, so the calls
             # gather again: each one, or once, before them.
-            for storage, gathers in ((None, 1 + num_chunks), (head_storage, 2)):
+            for head, gathers in ((None, 1 + num_chunks), (model.head, 2)):
                 with (
                     torch.no_grad(),
                     _count_collectives([head_bucket]) as (
                         (head_gathers, head_reduces),
                     ),
                 ):
-                    _chunked_loss_with_overrides(model, x, targets, num_chunks, storage)
+                    _chunked_loss_with_overrides(model, x, targets, num_chunks, head)
                 self.assertFalse(head_bucket.is_unsharded)
                 self.assertIsNone(head_bucket.group_pass)
                 self.assertEqual(head_bucket.modules_to_run, set())
@@ -1164,9 +1257,7 @@ class TestFlexShardEagerRuntime(TestCase):
                 return reduce_grads(*args, **kwargs)
 
             with patch.object(layer_bucket, "reduce_grads", side_effect=layer_reduce):
-                _chunked_loss_with_overrides(
-                    model, x, targets, num_chunks, head_storage
-                )
+                _chunked_loss_with_overrides(model, x, targets, num_chunks, model.head)
             _chunked_loss_with_overrides(reference, x, targets, num_chunks)
             self.assertEqual(head_resharded_at_layer_reduce, [True])
             self._assert_grads_match(model, reference)
@@ -1182,7 +1273,6 @@ class TestFlexShardEagerRuntime(TestCase):
         num_chunks = 3
         with single_rank_cuda_mesh() as mesh:
             model, reference, _, head_bucket = self._head_model(mesh)
-            head_storage = head_bucket.bucket_storage
             head_shard = model.head.weight
             for module in (model, reference):
                 module.layer.requires_grad_(False)
@@ -1212,7 +1302,7 @@ class TestFlexShardEagerRuntime(TestCase):
                         x,
                         targets,
                         num_chunks,
-                        head_storage,
+                        model.head,
                         after_chunk=after_chunk,
                     )
                 _chunked_loss_with_overrides(reference, x, targets, num_chunks)

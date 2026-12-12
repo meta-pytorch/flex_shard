@@ -21,7 +21,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     Transformer,
 )
 
-from .. import BucketSpec, flex_shard
+from .. import BucketSpec, flex_shard, FlexShardModule
 from ..custom_placements.shard import per_param_placements
 from ..flex_shard.bucket_storage import ParamInfo
 from ..flex_shard.placement_contract import Placement
@@ -94,6 +94,24 @@ def flex_shard_cuda(
         model,
         buckets=buckets,
     )
+
+
+def flex_shard_modules(model: nn.Module) -> list[FlexShardModule]:
+    """The root and the modules buckets hook, whose unshard() and reshard()
+    act on their own buckets."""
+    return [module for module in model.modules() if isinstance(module, FlexShardModule)]
+
+
+def unshard_all(model: nn.Module, *, async_op: bool = False) -> list:
+    """``unshard()`` on each FlexShardModule, as a pipeline schedule calls it
+    on each FSDPModule; the handles with ``async_op``."""
+    return [module.unshard(async_op=async_op) for module in flex_shard_modules(model)]
+
+
+def reshard_all(model: nn.Module) -> None:
+    """``reshard()`` on each FlexShardModule, as on each FSDPModule."""
+    for module in flex_shard_modules(model):
+        module.reshard()
 
 
 def make_test_sgd(params, *, lr: float):

@@ -95,11 +95,11 @@ Coming from FSDP2:
 
 | FSDP2 | FlexShard |
 | --- | --- |
-| `fully_shard` on child modules, then the root | One `flex_shard` call with explicit buckets |
+| `fully_shard` on child modules, then the root, making each an `FSDPModule` | One `flex_shard` call with explicit buckets, making the root and each module a bucket hooks a `FlexShardModule` |
 | `shard_placement_fn` returning `Shard(i)` | A `placement_fn` returning `Shard(i)`; one bucket may mix dims |
 | `fully_shard(layer.experts, mesh=efsdp_mesh)` | An expert `BucketSpec(..., mesh=efsdp_mesh)` |
 | `set_modules_to_forward_prefetch` / `set_modules_to_backward_prefetch` | `set_buckets_to_forward_prefetch` / `set_buckets_to_backward_prefetch` on `sharded_bucket_storages` entries |
-| `unshard()`, `reshard()`, `set_reshard_after_forward`, `set_manual_reshard`, `set_defer_gradient_reduction`, `set_partial_backward` on a group | The same methods on a bucket's storage, from `sharded_bucket_storages` or `model.bucket_storage_of(param)` |
+| `unshard()`, `reshard()`, `set_reshard_after_forward`, `set_manual_reshard`, `set_defer_gradient_reduction`, `set_partial_backward` on an `FSDPModule`, for its group | The same methods on a `FlexShardModule`, for its buckets, e.g. `model.lm_head.set_manual_reshard(True)` for `BucketSpec(["norm", "lm_head"], ...)`, or on a bucket's storage, from `sharded_bucket_storages` or `model.bucket_storage_of(param)` |
 | The optimizer holds DTensor parameters | The optimizer holds local shards; build it after sharding |
 | DCP saves DTensor state dicts | DCP saves local shards that declare their layouts ([Distributed checkpoints](#distributed-checkpoints)) |
 
@@ -196,7 +196,8 @@ projection.
 - **Resharding.** Each parameter has a persistent unsharded `nn.Parameter`.
   `reshard_after_forward=True` frees it after forward and re-gathers it for
   backward, also under activation checkpointing; with `False`, call
-  `model.reshard()` when no backward follows.
+  `reshard()` on each `FlexShardModule` when no backward follows, as on each
+  `FSDPModule`.
 - **Accumulation.** Call `model.set_requires_gradient_sync(is_last)` before each
   microbatch, as in FSDP2; `model.set_reshard_after_backward(False)` also keeps
   parameters gathered between microbatches. Both exist per bucket too.
@@ -207,20 +208,20 @@ projection.
 - **Late weight gradients.** `BucketSpec(defer_post_backward=True)` waits for
   `model.finish_deferred_backward(param)`, for kernels such as
   TransformerEngine's `delay_wgrad_compute`.
-- **Manual gathers.** `model.unshard()` gathers every bucket, for schedules that
-  bypass forward hooks.
+- **Manual gathers.** `unshard()` on a `FlexShardModule` gathers its buckets, as
+  FSDP2's on its group, for schedules that bypass forward hooks.
 - **Partial forwards.** A bucket over several modules handles forwards that skip
   some of them, as torchtitan's chunked loss does.
 - **Calls on their own.** For a module called on its own between the model's
   forward and backward, with a backward per call, such as the output projection
-  on each chunk of torchtitan's chunked loss, its bucket's storage takes FSDP2's
+  on each chunk of torchtitan's chunked loss, the module takes FSDP2's
   `set_manual_reshard`, `set_defer_gradient_reduction` and
-  `set_partial_backward`: the bucket stays gathered with its grads across the
-  calls, for one reduce-scatter later, without changing its settings. Without
-  grad, each call completes its forward and reshards, unless
+  `set_partial_backward` for its bucket: the bucket stays gathered with its
+  grads across the calls, for one reduce-scatter later, without changing its
+  settings. Without grad, each call completes its forward and reshards, unless
   `set_manual_reshard` keeps the bucket gathered.
 - **Errors.** FlexShard doesn't recover: after a backward raises, the next
-  forward or `model.reshard()` raises too.
+  forward or `reshard()` raises too.
 
 `finalize_backward()` and `unshard()` take `async_op=True` and then return a
 handle.

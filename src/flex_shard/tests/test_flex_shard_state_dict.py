@@ -10,6 +10,7 @@ from torch.testing._internal.common_utils import run_tests, TestCase
 from .. import is_flex_shard_param
 from .common import (
     flex_shard_cuda,
+    reshard_all,
     make_test_sgd,
     make_transformer_model,
     single_rank_cuda_mesh,
@@ -49,10 +50,10 @@ class TestFlexShardStateDict(TestCase):
             x = transformer_inputs(args, batch_size=3, device="cuda")
             self.assertEqual(source(x), target(x))
             # Those forwards left the buckets unsharded: state_dict() reshards
-            # first, and so does reshard().
+            # first, and so does reshard() on each FlexShardModule.
             sharded = source.state_dict(keep_vars=True).values()
             self.assertTrue(all(is_flex_shard_param(value) for value in sharded))
-            target.reshard()
+            reshard_all(target)
             self.assertTrue(all(is_flex_shard_param(p) for p in target.parameters()))
 
             source_optim = make_test_sgd(source.parameters(), lr=0.05)
