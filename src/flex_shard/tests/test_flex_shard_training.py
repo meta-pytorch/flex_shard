@@ -3122,6 +3122,68 @@ class TestFlexShardTraining(FSDPTest):
         check_flex_shard_parity(self, reference, model, self.rank, self.world_size)
 
     @skip_if_lt_x_gpu(2)
+    def test_bucketed_block_trains_a_rank_range_in_the_bucket_padding(self):
+        # The output layer's one row is less than a block per rank, so the
+        # last rank's range of its bucket is padding and its local shard is
+        # empty, as FSDP1 gives a rank past the flat parameter's data. AdamW
+        # steps over two microbatches, a backward without sync and a syncing
+        # one, match an unsharded reference, with reshard-after-forward on or
+        # off.
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        placement_fn = make_bucketed_block_placement_fn(
+            dims=(0,), blocks_per_rank=(1,) * self.world_size
+        )
+        for reshard_after_forward in (False, True):
+            with self.subTest(reshard_after_forward=reshard_after_forward):
+                torch.manual_seed(0)
+                model = torch.nn.Sequential(
+                    torch.nn.Linear(8, 8),
+                    torch.nn.ReLU(),
+                    torch.nn.Linear(8, 1, bias=False),
+                ).to(device_type)
+                reference = copy.deepcopy(model)
+                flex_shard(
+                    model,
+                    buckets=[
+                        BucketSpec(
+                            [f"{idx}.*"],
+                            placement_fn=placement_fn,
+                            mesh=mesh,
+                            reshard_after_forward=reshard_after_forward,
+                        )
+                        for idx in (0, 2)
+                    ],
+                )
+                last_rank = self.rank == self.world_size - 1
+                self.assertEqual(model[2].weight.numel(), 0 if last_rank else 8)
+                optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+                reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
+                torch.manual_seed(1 + self.rank)
+                for _ in range(3):
+                    for microbatch in range(2):
+                        model.set_requires_gradient_sync(microbatch == 1)
+                        x = torch.randn(4, 8, device=device_type)
+                        model(x).sum().backward()
+                        reference(x).sum().backward()
+                    _average_reference_grads(reference)
+                    optimizer.step()
+                    reference_optimizer.step()
+                    optimizer.zero_grad()
+                    reference_optimizer.zero_grad()
+                layouts = get_flex_shard_global_layouts(model)
+                for (fqn, param), reference_param in zip(
+                    model.named_parameters(), reference.parameters(), strict=True
+                ):
+                    offsets = layouts[fqn].global_offsets
+                    row = offsets[0][0] if offsets else 0
+                    self.assertEqual(
+                        param.detach(),
+                        reference_param.detach()[row : row + param.shape[0]],
+                    )
+                x = torch.randn(4, 8, device=device_type)
+                self.assertEqual(model(x), reference(x))
+
+    @skip_if_lt_x_gpu(2)
     def test_tied_weights_in_one_bucket(self):
         # Registered tying (output.weight is tok_embeddings.weight), which FSDP2
         # supports within one FSDP group. One bucket holds every name of the
