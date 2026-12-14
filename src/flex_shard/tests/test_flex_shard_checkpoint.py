@@ -161,6 +161,11 @@ class TestFlexShardGlobalLayout(TestCase):
             _global_layouts(named_params, placements, 1, 2)["weight"],
             GlobalLayout((4, 3), ((1, 0),), ((0, 0),), ((3, 3),)),
         )
+        # A rank range in the bucket's padding holds no chunk.
+        self.assertEqual(
+            _single_param_layout(placement, (1, 3), 1, 2),
+            GlobalLayout((1, 3), (), (), ()),
+        )
 
     def test_compose_multi_chunk(self) -> None:
         # The intermediate tensor stacks global rows [1, 3) and [5, 7).

@@ -202,8 +202,12 @@ class BucketSpec:
             receives them as a ``GradientReduction``.
         reshard_after_forward: Whether to free this bucket's unsharded
             parameters after forward and re-gather them before backward. This
-            defaults to True. Under ``torch.compile`` the traced graph owns
-            buffer lifetimes instead.
+            defaults to True. Without it they stay unsharded after any
+            forward, as in FSDP2, including one without grad: reentrant
+            activation checkpointing (e.g. Megatron's recompute) runs its
+            forward so and recomputes it in backward with them, and after an
+            inference forward ``FlexShardModule.reshard()`` frees them. Under
+            ``torch.compile`` the traced graph owns buffer lifetimes instead.
         pre_backward_hook: Optional callable run with this bucket's
             ``(fqn, unsharded param)`` pairs once they are unsharded and before
             its backward runs: in its pre-backward hook, and when activation

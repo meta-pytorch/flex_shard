@@ -37,6 +37,7 @@ from .utils import (
     foreach_copy_,
     pack_tensors_into_flat_buffer_with_scratch,
     reduce_scatter_grads,
+    view_outside_inference_mode,
 )
 
 if TYPE_CHECKING:
@@ -514,7 +515,7 @@ class BlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
-        recv_buf = torch.empty(
+        recv_buf = prepared.empty_output(
             state.layout.padded_segment_numel,
             dtype=send_buf.dtype,
             device=send_buf.device,
@@ -558,6 +559,9 @@ class BucketedBlockShard(Placement):
         infos: list[ParamInfo]
         pg: Any
         debug_fqn: str | None
+        # Whether the send buffer is the local bucket storage itself, with no
+        # cast or padding copy.
+        send_buf_is_local_storage: bool = False
 
     @dataclass(frozen=True)
     class _ReduceGradState:
@@ -798,7 +802,6 @@ class BucketedBlockShard(Placement):
 
         local_metadata: dict[str, tuple[torch.Size, int, int]] = {}
         param_layouts: dict[str, BucketParamLayout] = {}
-        has_local_param_data = False
         for fqn, param in named_params:
             if param.dtype != dtype:
                 raise ValueError(
@@ -814,11 +817,11 @@ class BucketedBlockShard(Placement):
                 )
             param_start = param_offsets[fqn]
             param_end = param_start + param.numel()
-            local_start = max(rank_start, param_start)
+            # Clamped to the rank range, so a param with no local data still
+            # views the local bucket, empty, at its edge.
+            local_start = min(max(rank_start, param_start), rank_end)
             local_end = min(rank_end, param_end)
             local_numel = max(0, local_end - local_start)
-            if local_numel > 0:
-                has_local_param_data = True
             local_shape = self._local_shape_from_numel(param.shape, local_numel)
             byte_offset = (local_start - rank_start) * dtype.itemsize
             local_metadata[fqn] = (local_shape, local_numel, byte_offset)
@@ -843,13 +846,6 @@ class BucketedBlockShard(Placement):
                 byte_offset=byte_offset,
                 storage_nbytes=local_numel * dtype.itemsize,
                 bucket_layout=bucket_layout,
-            )
-
-        if rank_numels[rank] > 0 and not has_local_param_data:
-            raise ValueError(
-                "BucketedBlockShard planned a rank-local bucket range that "
-                "contains only padding. Split the bucket or choose blocks_per_rank "
-                "that assign parameter data to every non-empty rank."
             )
 
         return BucketStorageLayout(
@@ -890,39 +886,43 @@ class BucketedBlockShard(Placement):
             return tensors[0].new_empty(0)
 
         bucket_storage: torch.UntypedStorage | None = None
-        bucket_start_ptr: int | None = None
+        bucket_start_nbytes: int | None = None
         bucket_tensor: torch.Tensor | None = None
+        # Every local tensor views the local bucket, an empty one included
+        # (see bucket_storage_layout): a rank range in the bucket's padding
+        # has only empty ones. Their data_ptr() is null, so locate the bucket
+        # by storage offsets.
         for tensor, info in zip(tensors, infos, strict=True):
-            if tensor.numel() == 0:
-                continue
             storage = tensor.untyped_storage()
-            storage_start_ptr = tensor.data_ptr() - info.byte_offset
+            start_nbytes = tensor.storage_offset() * tensor.element_size()
+            start_nbytes -= info.byte_offset
             if bucket_storage is None:
                 bucket_storage = storage
-                bucket_start_ptr = storage_start_ptr
+                bucket_start_nbytes = start_nbytes
                 bucket_tensor = tensor
             elif (
                 storage.data_ptr() != bucket_storage.data_ptr()
-                or storage_start_ptr != bucket_start_ptr
+                or start_nbytes != bucket_start_nbytes
             ):
                 raise ValueError(
                     "BucketedBlockShard expected local tensors to share one "
                     "bucket storage allocation."
                 )
-            storage_offset_bytes = storage_start_ptr - storage.data_ptr()
-            if storage_offset_bytes % tensor.element_size() != 0:
+            if start_nbytes % tensor.element_size() != 0:
                 raise AssertionError(
                     "BucketedBlockShard local bucket storage is not dtype-aligned."
                 )
 
-        if bucket_storage is None or bucket_start_ptr is None or bucket_tensor is None:
-            raise ValueError(
-                "BucketedBlockShard cannot create a view-in send buffer because "
-                "this rank has no parameter tensor covering its non-empty bucket "
-                "range."
+        if (
+            bucket_storage is None
+            or bucket_start_nbytes is None
+            or bucket_tensor is None
+        ):
+            raise AssertionError(
+                "BucketedBlockShard needs the local tensors of a non-empty bucket "
+                "range to view it."
             )
-        storage_offset_bytes = bucket_start_ptr - bucket_storage.data_ptr()
-        storage_offset = storage_offset_bytes // bucket_tensor.element_size()
+        storage_offset = bucket_start_nbytes // bucket_tensor.element_size()
         return bucket_tensor.new_empty(0).set_(
             bucket_storage,
             storage_offset,
@@ -944,7 +944,7 @@ class BucketedBlockShard(Placement):
                 "BucketedBlockShard requires one unsharded dtype per bucket."
             )
         with _record_copy_in_if_eager():
-            send_buf = self._make_local_bucket_view(tensors, infos)
+            local_bucket = send_buf = self._make_local_bucket_view(tensors, infos)
             copy_in_scratch: list[torch.Tensor] = []
             if send_buf.dtype != dtype:
                 send_buf, copy_in_scratch = pack_tensors_into_flat_buffer_with_scratch(
@@ -964,6 +964,7 @@ class BucketedBlockShard(Placement):
                 infos=infos,
                 pg=mesh.get_group(),
                 debug_fqn=debug_fqn,
+                send_buf_is_local_storage=send_buf is local_bucket,
             ),
         )
 
@@ -978,15 +979,27 @@ class BucketedBlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
+        world_size = dist.get_world_size(state.pg)
         if prepared.persistent_buffers is not None:
             # A refill gathers straight into the persistent bucket.
             gathered_bucket = prepared.persistent_buffers[0]
+        elif (
+            prepared.persistent and world_size == 1 and state.send_buf_is_local_storage
+        ):
+            # On one rank the local bucket is the whole bucket: the full params
+            # view it in place, with no all-gather and no second copy (see
+            # PlacementUnshardResult.persistent_buffers).
+            prepared.buffers.insert(1, view_outside_inference_mode(send_buf))
+            return None
         else:
-            gathered_bucket = send_buf.new_empty(
-                self._bucket_layout(state.infos[0]).global_numel
+            # The first unshard gathers into what becomes the persistent
+            # bucket, from the pool of the stream that keeps it.
+            gathered_bucket = prepared.empty_output(
+                self._bucket_layout(state.infos[0]).global_numel,
+                dtype=send_buf.dtype,
+                device=send_buf.device,
             )
             prepared.buffers.insert(1, gathered_bucket)
-        world_size = dist.get_world_size(state.pg)
         # Each rank sends its padded range, so the output is that many padded
         # segments: the bucket itself unless some range is padded.
         output = gathered_bucket
@@ -1028,16 +1041,10 @@ class BucketedBlockShard(Placement):
                 full_params=[],
                 persistent_buffers=list(prepared.persistent_buffers),
             )
-        gathered_bucket = prepared.buffers[1]
-        if prepared.persistent:
-            # The first unshard: the gathered bucket comes from the unshard
-            # stream, and persistent storage lives on the current stream, so
-            # copy into it. Refills gather into it.
-            bucket = torch.empty_like(gathered_bucket)
-            with _record_copy_out_if_eager():
-                bucket.copy_(gathered_bucket)
-        else:
-            bucket = gathered_bucket
+        # The first unshard gathered into the bucket, which a persistent
+        # unshard keeps (run allocated it on the stream that keeps it), and
+        # refills gather into.
+        bucket = prepared.buffers[1]
         full_params: list[torch.Tensor] = []
         for info in prepared.placement_state.infos:
             param_offset = self._param_layout(info).param_offset
@@ -1356,7 +1363,7 @@ class BucketedBlockShard(Placement):
             )
         state = prepared.placement_state
         send_buf = prepared.buffers[0]
-        recv_buf = torch.empty(
+        recv_buf = prepared.empty_output(
             state.padded_segment_numel,
             dtype=send_buf.dtype,
             device=send_buf.device,

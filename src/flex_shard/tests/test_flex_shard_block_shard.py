@@ -200,7 +200,11 @@ class TestBucketedBlockShardDistributed(FSDPTestMultiThread):
                     bucket_storage.byte_storage.untyped_storage().data_ptr(),
                 )
 
-    def test_bucketed_block_rejects_padding_only_local_bucket_range(self):
+    def test_bucketed_block_rank_range_in_the_bucket_padding(self):
+        # One row over two ranks: rank 1's range is the bucket's padding. As
+        # FSDP1 gives a rank past the flat parameter's data an all-padding
+        # shard, rank 1 holds that padding, its local shard is empty, and the
+        # all-gather still sends the local bucket itself.
         mesh = self._mesh()
         placement = BucketedBlockShard(dims=(0,), blocks_per_rank=(1, 1))
 
@@ -213,6 +217,7 @@ class TestBucketedBlockShardDistributed(FSDPTestMultiThread):
 
         model = TinyModule()
         named_params = list(model.named_parameters())
+        original_weight = model.weight.detach().clone()
         placements = {fqn: (placement,) for fqn, _ in named_params}
         bucket_spec = BucketSpec(
             ["*"],
@@ -223,27 +228,35 @@ class TestBucketedBlockShardDistributed(FSDPTestMultiThread):
             mesh=mesh,
             reshard_after_forward=False,
         )
+        bucket_storage = ShardedBucketStorage.from_bucket(
+            model,
+            named_params,
+            placements,
+            mesh,
+            torch.device("cpu"),
+            bucket_spec,
+        )
+        self.assertEqual(bucket_storage.total_bytes, 4 * torch.float32.itemsize)
+        info = bucket_storage.param_infos["weight"]
+        local_shard = bucket_storage.get_local_view("weight")
+        self.assertEqual(local_shard.shape, (1 - self.rank, 4))
 
-        if self.rank == 0:
-            bucket_storage = ShardedBucketStorage.from_bucket(
-                model,
-                named_params,
-                placements,
-                mesh,
-                torch.device("cpu"),
-                bucket_spec,
-            )
-            self.assertEqual(bucket_storage.total_bytes, 4 * torch.float32.itemsize)
-        else:
-            with self.assertRaisesRegex(ValueError, "contains only padding"):
-                ShardedBucketStorage.from_bucket(
-                    model,
-                    named_params,
-                    placements,
-                    mesh,
-                    torch.device("cpu"),
-                    bucket_spec,
-                )
+        prepared = placement.prepare_unshard_bucket([local_shard], [info], mesh, None)
+        self.assertEqual(
+            prepared.buffers[0].data_ptr(), bucket_storage.byte_storage.data_ptr()
+        )
+        placement.run_prepared_unshard(prepared)
+        (full_weight,) = placement.finish_prepared_unshard(prepared).full_params
+        self.assertEqual(full_weight, original_weight)
+
+        grad = torch.arange(4, dtype=torch.float32).view(1, 4)
+        prepared_grad = placement.prepare_reduce_grad([grad], [info], mesh, None)
+        reduce_result = placement.reduce_prepared_grad(
+            prepared_grad, GradientReduction()
+        )
+        (sharded_grad,) = reduce_result.sharded_grads
+        self.assertEqual(sharded_grad, _expected_bucketed_local(grad, info))
+        self.assertEqual(sharded_grad.shape, (1 - self.rank, 4))
 
     def test_bucketed_block_unshard_is_view_in_and_view_out(self):
         mesh = self._mesh()
