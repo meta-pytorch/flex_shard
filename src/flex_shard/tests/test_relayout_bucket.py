@@ -11,7 +11,7 @@ from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTest
 from torch.testing._internal.common_utils import run_tests
 
-from .. import flex_shard, relayout_bucket
+from .. import flex_shard, get_bucket_storage, relayout_bucket
 from ..custom_placements.owned import (
     BucketedOwned,
     make_bucketed_owned_full_param_placement_fn,
@@ -99,11 +99,17 @@ class TestRelayoutBucket(FSDPTest):
         model, full_params = self._model(mesh, mp_policy, owners_first=not relayout)
         if relayout:
             storage = model.sharded_bucket_storages[1]
+            old_param = model[2].weight
+            self.assertIs(get_bucket_storage(old_param), storage)
             new_storage = relayout_bucket(
                 model, storage, make_bucketed_owned_full_param_placement_fn()
             )
             self.assertIs(model.sharded_bucket_storages[1], new_storage)
             self.assertIsNot(new_storage, storage)
+            # The new parameters find the new storage, and the replaced
+            # parameter, which no bucket holds now, finds none.
+            self.assertIs(get_bucket_storage(model[2].weight), new_storage)
+            self.assertIsNone(get_bucket_storage(old_param))
         placements = {
             fqn: type(info.placement).__name__
             for storage in model.sharded_bucket_storages
