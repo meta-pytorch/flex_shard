@@ -15,7 +15,12 @@ from .checkpoint import (
     register_optimizer_checkpoint_hook,
     set_state_dict_global_layouts,
 )
-from .flex_shard import flex_shard, FlexShardModule, relayout_bucket
+from .flex_shard import (
+    flex_shard,
+    FlexShardModule,
+    get_bucket_storage,
+    relayout_bucket,
+)
 from .param_init import init_from_full
 from .placement_contract import (
     BucketParamStorageLayout,
@@ -30,7 +35,6 @@ from .placement_contract import (
     set_partial_grad_group,
 )
 from .sharded_param import (
-    get_bucket_storage,
     get_global_shape,
     get_mesh,
     get_outer_layout,

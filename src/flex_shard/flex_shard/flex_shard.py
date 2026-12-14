@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import cast, TYPE_CHECKING
 
@@ -54,12 +55,17 @@ if TYPE_CHECKING:
 __all__ = [
     "FlexShardModule",
     "flex_shard",
+    "get_bucket_storage",
     "relayout_bucket",
 ]
 
 
 _SHARDED_BUCKET_STORAGES_ATTR = "_sharded_bucket_storages"
 _EAGER_HOOKS_INSTALLED_ATTR = "_flex_shard_eager_hooks_installed"
+
+# The modules flex_shard() sharded, for get_bucket_storage. Weak, so a model
+# that is dropped is freed with its bucket storages.
+_FLEX_SHARD_MODULES: weakref.WeakSet[FlexShardModule] = weakref.WeakSet()
 
 
 class FlexShardModule:
@@ -243,6 +249,12 @@ class FlexShardModule:
         return self._bucket_holding(param).bucket_storage
 
     def _bucket_holding(self, param: nn.Parameter) -> BucketRuntime:
+        bucket = self._find_bucket(param)
+        if bucket is None:
+            raise ValueError("FlexShard: param is not in this module's buckets.")
+        return bucket
+
+    def _find_bucket(self, param: torch.Tensor) -> BucketRuntime | None:
         for context in getattr(self, _EAGER_COMM_CONTEXTS_ATTR, {}).values():
             for bucket in context.buckets:
                 if any(
@@ -250,7 +262,7 @@ class FlexShardModule:
                     for p in (*bucket.sharded_params, *(bucket.unsharded_params or ()))
                 ):
                     return bucket
-        raise ValueError("FlexShard: param is not in this module's buckets.")
+        return None
 
     def _bucket_storages(self, recurse: bool) -> list[ShardedBucketStorage]:
         modules = self.modules() if recurse else [self]
@@ -682,7 +694,28 @@ def _attach_flex_shard_module_state(
     cls = type(module)
     if not issubclass(cls, FlexShardModule):
         module.__class__ = type(cls.__name__, (FlexShardModule, cls), {})
+    _FLEX_SHARD_MODULES.add(module)
     return cast(FlexShardModule, module)
+
+
+def get_bucket_storage(param: torch.Tensor) -> ShardedBucketStorage | None:
+    """Return the bucket storage holding a FlexShard parameter, or ``None``.
+
+    ``param`` is a local shard or, while its bucket is unsharded, the
+    unsharded param that replaces it on its module, so a module's parameter
+    finds its bucket either way, e.g. ``get_bucket_storage(lm_head.weight)``.
+    Unlike ``FlexShardModule.bucket_storage_of``, it doesn't need the module
+    ``flex_shard()`` sharded: it asks each live one, which looks in the
+    buckets its hooks use, so it follows the parameters ``to_empty()`` and
+    ``relayout_bucket`` install. The storage takes per-bucket calls, like the
+    ``fully_shard`` group of an FSDP2 module. Eager only, once the module is
+    materialized: before that, no bucket holds a parameter.
+    """
+    for module in list(_FLEX_SHARD_MODULES):
+        bucket = module._find_bucket(param)
+        if bucket is not None:
+            return bucket.bucket_storage
+    return None
 
 
 @dataclass(frozen=True)

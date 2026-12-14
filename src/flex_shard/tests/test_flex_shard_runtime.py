@@ -9,6 +9,7 @@ import copy
 import dataclasses
 import gc
 import warnings
+import weakref
 from unittest.mock import Mock, patch
 
 import torch
@@ -369,10 +370,21 @@ class TestFlexShardEagerRuntime(TestCase):
             flex_shard_cuda(model, mesh)
             for storage in model.sharded_bucket_storages:
                 self.assertEqual(storage.byte_storage.device.type, "meta")
+            output_storage = next(
+                storage
+                for storage in model.sharded_bucket_storages
+                if "output.weight" in storage._param_infos
+            )
+            # No bucket holds a parameter before the runtime is installed.
+            self.assertIsNone(get_bucket_storage(model.output.weight))
 
             # The second to_empty() replaces the params the runtime captured.
             for _ in range(2):
+                replaced = model.output.weight
                 model.to_empty(device="cuda")
+                # The lookup follows the parameters to_empty() installs.
+                self.assertIs(get_bucket_storage(model.output.weight), output_storage)
+                self.assertIsNone(get_bucket_storage(replaced))
                 for storage in model.sharded_bucket_storages:
                     self.assertEqual(storage.byte_storage.device.type, "cuda")
                 for param in model.parameters():
@@ -862,6 +874,57 @@ class TestFlexShardEagerRuntime(TestCase):
             output.register_hook(lambda grad: second.unshard())
             with self.assertRaisesRegex(RuntimeError, "cannot run in backward"):
                 output.sum().backward()
+
+    def test_get_bucket_storage_split_module(self):
+        # Buckets take parameters, so one module's weight and bias can be in
+        # two buckets: each finds its own, sharded or unsharded, and training
+        # matches an unsharded reference.
+        with single_rank_cuda_mesh() as mesh:
+            torch.manual_seed(0)
+            reference = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 8))
+            reference.cuda()
+            model = copy.deepcopy(reference)
+            flex_shard(
+                model,
+                buckets=[
+                    _bucket(["0.weight"], mesh, True),
+                    _bucket(["0.bias"], mesh, True),
+                    _bucket(["2.*"], mesh, True),
+                ],
+            )
+            weight_storage, bias_storage, _ = model.sharded_bucket_storages
+            self.assertIs(get_bucket_storage(model[0].weight), weight_storage)
+            self.assertIs(get_bucket_storage(model[0].bias), bias_storage)
+            weight_storage.unshard()
+            self.assertIs(get_bucket_storage(model[0].weight), weight_storage)
+            self.assertIs(get_bucket_storage(model[0].bias), bias_storage)
+            weight_storage.reshard()
+
+            for _ in range(2):
+                inp = torch.randn(4, 8, device="cuda")
+                model(inp).sum().backward()
+                reference(inp).sum().backward()
+            for param, ref_param in zip(
+                model.parameters(), reference.parameters(), strict=True
+            ):
+                self.assertEqual(param.grad, ref_param.grad, atol=0, rtol=0)
+
+    def test_get_bucket_storage_holds_modules_weakly(self):
+        # The lookup doesn't keep a sharded model alive: once dropped, it and
+        # its bucket storages are freed, and its parameters find no bucket.
+        with single_rank_cuda_mesh() as mesh:
+            model = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 8))
+            flex_shard(model, buckets=[_bucket(["*"], mesh, True)])
+            model(torch.randn(4, 8, device="cuda")).sum().backward()
+            param = model[0].weight
+            self.assertIs(get_bucket_storage(param), model.sharded_bucket_storages[0])
+            model_ref = weakref.ref(model)
+            storage_ref = weakref.ref(model.sharded_bucket_storages[0])
+            del model
+            gc.collect()
+            self.assertIsNone(model_ref())
+            self.assertIsNone(storage_ref())
+            self.assertIsNone(get_bucket_storage(param))
 
     def test_chunked_head(self):
         # torchtitan's chunked loss with the norm and the head in one bucket:
