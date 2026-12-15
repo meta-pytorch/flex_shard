@@ -941,8 +941,9 @@ class ShardedBucketStorage:
         ``set_manual_reshard`` on its group, without changing its reshard
         settings.
 
-        While enabled, only ``reshard()`` (or ``FlexShardModule.reshard()``)
-        reshards the bucket: reshard-after-forward, a forward without grad, a
+        While enabled, only ``reshard()``, on the storage or on a
+        FlexShardModule the bucket hooks, or ``reset_iter_state()`` reshards
+        the bucket: reshard-after-forward, a forward without grad, a
         backward without gradient sync under ``reshard_after_backward``, and a
         syncing backward, which otherwise always reshards, leave it gathered.
         With torchtitan's chunked loss, for example, the output projection
@@ -1070,7 +1071,9 @@ class ShardedBucketStorage:
         Right after this bucket unshards in its pre-forward hook, the listed
         buckets start their all-gathers, in order, unless they are unsharded
         already. Each stays in flight until its own hook takes it, or the
-        backward or ``FlexShardModule.reshard()`` releases it, so listing more
+        backward, its own ``reshard()``, on its storage or on a
+        FlexShardModule it hooks, or ``reset_iter_state()`` releases it, so
+        listing more
         buckets overlaps more communication and holds more unsharded buckets
         at once. Without a list, a bucket prefetches the next bucket in the
         learned forward order, one prefetch at a time; a list, even an empty
@@ -1110,8 +1113,9 @@ def _check_prefetch_buckets(
     for bucket in buckets:
         if not isinstance(bucket, ShardedBucketStorage):
             raise TypeError(
-                "Prefetch targets must be entries of "
-                f"FlexShardModule.sharded_bucket_storages, got {type(bucket).__name__}."
+                "Prefetch targets must be bucket storages, e.g. entries of the "
+                "root's sharded_bucket_storages or from bucket_storage_of(param), "
+                f"got {type(bucket).__name__}."
             )
     return buckets
 

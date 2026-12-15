@@ -25,6 +25,7 @@ from .. import (
     FlexShardModule,
     is_flex_shard_param,
     MixedPrecisionPolicy,
+    relayout_bucket,
 )
 from ..custom_placements.block_shard import (
     BucketedBlockShard,
@@ -826,7 +827,7 @@ class TestFlexShardEagerRuntime(TestCase):
             first_bucket, second_bucket = _buckets(model)
             local_shard = model[2].weight
             self.assertIs(model.bucket_storage_of(local_shard), second)
-            with self.assertRaisesRegex(ValueError, "not in this module's buckets"):
+            with self.assertRaisesRegex(ValueError, "not in any bucket"):
                 model.bucket_storage_of(nn.Parameter(torch.zeros(1)))
 
             second.unshard()
@@ -980,6 +981,18 @@ class TestFlexShardEagerRuntime(TestCase):
                     model.named_parameters(), reference.parameters(), strict=True
                 ):
                     torch.testing.assert_close(param.grad, ref_param.grad, msg=fqn)
+
+    def test_relayout_bucket_takes_the_root(self):
+        # Only the root holds the bucket storages, so relayout_bucket names it
+        # rather than the module a bucket hooks.
+        with single_rank_cuda_mesh() as mesh:
+            model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4)).cuda()
+            flex_shard(
+                model, buckets=[_bucket([name], mesh, True) for name in ("0", "1")]
+            )
+            storage = model.sharded_bucket_storages[0]
+            with self.assertRaisesRegex(ValueError, "takes the module flex_shard"):
+                relayout_bucket(model[0], storage, per_param_placements)
 
     def test_flex_shard_module_does_not_keep_the_root_alive(self):
         # Before materialization, when no runtime hook refers to a bucket, a

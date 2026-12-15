@@ -331,7 +331,9 @@ class FlexShardModule:
                     for p in (*bucket.sharded_params, *(bucket.unsharded_params or ()))
                 ):
                     return bucket
-        raise ValueError("FlexShard: param is not in this module's buckets.")
+        raise ValueError(
+            "FlexShard: param is not in any bucket of this flex_shard() call."
+        )
 
     def _root(self) -> FlexShardModule:
         root = getattr(self, _FLEX_SHARD_ROOT_ATTR)()
@@ -412,9 +414,10 @@ class FlexShardModule:
         microbatch; like FSDP2, there is no ``no_sync()`` context manager.
         Eager only: torch.compile raises ``NotImplementedError``.
 
-        To set one bucket, e.g. to keep reduce-scattering expert buckets whose
-        full gradients are large, call it with ``recurse=False`` on its module,
-        or ``set_requires_gradient_sync`` on its storage.
+        To set only some buckets, e.g. to keep reduce-scattering expert buckets
+        whose full gradients are large, call it with ``recurse=False`` on the
+        module they hook, which sets each bucket hooked on it, or call
+        ``set_requires_gradient_sync`` on one bucket's storage.
         """
         for bucket_storage in self._bucket_storages(recurse):
             bucket_storage.set_requires_gradient_sync(requires_gradient_sync)
@@ -632,7 +635,13 @@ def relayout_bucket(
     and forward hooks, and is no longer ``fsdp2_compatible``. Returns the new
     storage, which replaces the old one in ``module.sharded_bucket_storages``.
     """
-    storages = module.sharded_bucket_storages
+    # Only the root holds the storages; other FlexShardModules hold none.
+    storages = getattr(module, _SHARDED_BUCKET_STORAGES_ATTR, None)
+    if storages is None:
+        raise ValueError(
+            "FlexShard: relayout_bucket takes the module flex_shard() sharded, "
+            "whose sharded_bucket_storages hold every bucket."
+        )
     index = next(
         (i for i, storage in enumerate(storages) if storage is bucket_storage), None
     )
