@@ -195,9 +195,9 @@ projection.
   the dense data-parallel size on expert buckets.
 - **Resharding.** Each parameter has a persistent unsharded `nn.Parameter`.
   `reshard_after_forward=True` frees it after forward and re-gathers it for
-  backward, also under activation checkpointing; with `False`, call
-  `reshard()` on each `FlexShardModule` after a forward without grad, as on
-  each `FSDPModule`. After a forward with grad whose backward won't run, call
+  backward, also under activation checkpointing; with `False`, it stays
+  gathered until backward. A forward without grad reshards its buckets
+  itself. After a forward with grad whose backward won't run, call
   `reset_iter_state()` on the root, as in FSDP2: it reshards every bucket and
   clears what that backward would have.
 - **Accumulation.** Call `model.set_requires_gradient_sync(is_last)` before each

@@ -1244,14 +1244,40 @@ class TestFlexShardEagerRuntime(TestCase):
 
     def test_module_without_buckets_checks_raised_backward(self):
         # The root owns no bucket here, so its reshard() and unshard() act on
-        # none, but after a backward that raised they raise too, as every
-        # module's do, and so does reset_iter_state().
+        # none, but they check what every module's do: they raise in backward,
+        # before waiting on a finalize_backward() handle, and after a backward
+        # that raised, as reset_iter_state() does then too.
         with single_rank_cuda_mesh() as mesh:
             model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).cuda()
             flex_shard(
                 model,
                 buckets=[_bucket([str(idx)], mesh, True) for idx in range(2)],
             )
+            x = torch.randn(4, 8, device="cuda")
+            errors = []
+
+            def reshard_in_backward(grad):
+                for call in (model.reshard, model.unshard):
+                    try:
+                        call()
+                    except RuntimeError as error:
+                        errors.append(str(error))
+                return grad
+
+            output = model(x)
+            output.register_hook(reshard_in_backward)
+            output.sum().backward()
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(all("cannot run in backward" in e for e in errors))
+
+            model.set_manual_backward_finalization(True)
+            model(x).sum().backward()
+            handle = model.finalize_backward(async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "wait on the finalize_backward"):
+                model.reshard()
+            handle.wait()
+            model.reshard()
+            model.set_manual_backward_finalization(False)
 
             def fail(grad):
                 raise RuntimeError("injected backward failure")
@@ -1262,7 +1288,7 @@ class TestFlexShardEagerRuntime(TestCase):
                 lambda module, args, output: output.register_hook(fail) and None
             )
             with self.assertRaisesRegex(RuntimeError, "injected backward failure"):
-                model(torch.randn(4, 8, device="cuda")).sum().backward()
+                model(x).sum().backward()
             for call in (model.reshard, model.unshard, model.reset_iter_state):
                 with self.assertRaisesRegex(RuntimeError, "a previous backward raised"):
                     call()

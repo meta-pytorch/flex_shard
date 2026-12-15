@@ -178,18 +178,19 @@ class FlexShardModule:
     def reshard(self) -> None:
         """Reshard this module's buckets, like FSDP2's ``FSDPModule.reshard()``
         (``ShardedBucketStorage.reshard``). Not recursive: as with FSDP2, call
-        it on each FlexShardModule to reshard every bucket, e.g. after a
-        forward without grad, such as evaluation, of buckets without
-        reshard-after-forward. After a forward with grad whose backward won't
-        run, call :meth:`reset_iter_state` on the root instead, which also
-        clears what that backward would have. Until then,
-        ``module.parameters()`` returns their unsharded params, so zero grads
+        it on each FlexShardModule to reshard every bucket, e.g. after
+        :meth:`unshard` or under ``set_manual_reshard``. A forward without
+        grad reshards its buckets itself. After a forward with grad whose
+        backward won't run, call :meth:`reset_iter_state` on the root instead,
+        which also clears what that backward would have. Until then,
+        ``module.parameters()`` returns unsharded params, so zero grads
         through the optimizer rather than ``module.zero_grad()``. Grads
-        accumulated without sync are kept.
+        accumulated without sync are kept. Call it outside backward and after
+        waiting on any ``finalize_backward`` handle.
         """
-        contexts = self._contexts()
-        for context in contexts:
-            context.check_no_raised_backward()
+        # Every context, so a module without buckets of its own checks too.
+        for context in self._contexts():
+            context.check_outside_backward("reshard")
         for _, bucket in self._own_buckets():
             bucket.bucket_storage.reshard()
 
