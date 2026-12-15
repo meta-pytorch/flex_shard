@@ -63,6 +63,8 @@ _SHARDED_BUCKET_STORAGES_ATTR = "_sharded_bucket_storages"
 _EAGER_HOOKS_INSTALLED_ATTR = "_flex_shard_eager_hooks_installed"
 _FLEX_SHARD_ROOT_ATTR = "_flex_shard_root"
 _OWN_BUCKET_INDICES_ATTR = "_flex_shard_own_bucket_indices"
+# On each FlexShardModule class flex_shard() makes, the class it extends.
+_ORIG_CLS_ATTR = "_flex_shard_orig_cls"
 # One FlexShardModule class per module class, as fully_shard keeps one FSDP
 # class per module class, so e.g. all transformer blocks share one class.
 _FLEX_SHARD_MODULE_CLASSES: dict[type[nn.Module], type[nn.Module]] = {}
@@ -86,6 +88,28 @@ class FlexShardModule:
     ``finish_deferred_backward`` act on the whole ``flex_shard`` call from any
     of them.
     """
+
+    def __new__(cls, *args, **kwargs):
+        """Build the module's original class, as FSDP2's ``FSDPModule.__new__``
+        does, when code makes a new module of a FlexShardModule's class: e.g.
+        slicing an ``nn.Sequential`` calls ``type(self)(...)``, and the slice
+        isn't sharded, so it gets no FlexShard methods."""
+        orig_cls = cls.__dict__.get(_ORIG_CLS_ATTR)
+        if orig_cls is None:
+            return super().__new__(cls)
+        module = orig_cls.__new__(orig_cls, *args, **kwargs)
+        module.__init__(*args, **kwargs)
+        return module
+
+    def __deepcopy__(self, memo):
+        """A copy would share the original's bucket storages and runtime, so
+        its methods would act on the original's buckets. FSDP2 doesn't
+        support deepcopy either."""
+        raise RuntimeError(
+            "FlexShard: deepcopy of a FlexShardModule isn't supported, since the "
+            "copy would share the original's buckets. Copy the model before "
+            "flex_shard(), or save and load a state dict."
+        )
 
     @property
     def sharded_bucket_storages(self) -> list[ShardedBucketStorage]:
@@ -790,7 +814,7 @@ def _attach_flex_shard_module_state(
         if not issubclass(cls, FlexShardModule):
             if cls not in _FLEX_SHARD_MODULE_CLASSES:
                 _FLEX_SHARD_MODULE_CLASSES[cls] = type(
-                    cls.__name__, (FlexShardModule, cls), {}
+                    cls.__name__, (FlexShardModule, cls), {_ORIG_CLS_ATTR: cls}
                 )
             owner.__class__ = _FLEX_SHARD_MODULE_CLASSES[cls]
     return cast(FlexShardModule, module)

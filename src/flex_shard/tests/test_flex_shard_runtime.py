@@ -925,6 +925,28 @@ class TestFlexShardEagerRuntime(TestCase):
             model[2].set_manual_backward_finalization(True)
             self.assertTrue(context.manual_backward_finalization)
 
+    def test_flex_shard_module_new_and_deepcopy(self):
+        # As with FSDP2's FSDPModule, a new module of a FlexShardModule's class,
+        # e.g. a slice of a sharded nn.Sequential, is built as the original
+        # class, and deepcopy raises instead of making a copy whose methods
+        # would act on the original's buckets.
+        with single_rank_cuda_mesh() as mesh:
+            model = nn.Sequential(
+                nn.Sequential(nn.Linear(4, 4), nn.ReLU(), nn.Linear(4, 4)),
+                nn.Linear(4, 4),
+            ).cuda()
+            flex_shard(
+                model, buckets=[_bucket([name], mesh, True) for name in ("0", "1")]
+            )
+            self.assertIsInstance(model[0], FlexShardModule)
+            for container in (model, model[0]):
+                piece = container[:1]
+                self.assertIs(type(piece), nn.Sequential)
+                self.assertIs(piece[0], container[0])
+            for module in (model, model[0]):
+                with self.assertRaisesRegex(RuntimeError, "deepcopy of a FlexShard"):
+                    copy.deepcopy(module)
+
     def test_flex_shard_module_does_not_keep_the_root_alive(self):
         # Before materialization, when no runtime hook refers to a bucket, a
         # FlexShardModule holds its root only weakly.
