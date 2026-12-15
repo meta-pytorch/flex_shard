@@ -21,9 +21,16 @@ there, without communication.
 """
 
 import argparse
+import fcntl
 import math
 import os
+import pickle
+import re
+import shutil
+import stat
+import tempfile
 import time
+import zipfile
 
 import torch
 import torch.distributed as dist
@@ -99,7 +106,10 @@ def parse_args():
     )
     parser.add_argument(
         "--checkpoint-dir",
-        help="save here every --checkpoint-interval steps; resume from the latest",
+        help=(
+            "save here every --checkpoint-interval steps and resume from the "
+            "latest complete checkpoint"
+        ),
     )
     parser.add_argument("--checkpoint-interval", type=int, default=500)
     parser.add_argument(
@@ -396,10 +406,101 @@ def checkpoint_state(model, optimizers, schedulers, step):
     }
 
 
+def _data_checkpoint_path(path, rank):
+    return os.path.join(path, f"data_rank{rank}.pt")
+
+
+def _checkpoint_on_rank_zero(operation, *args):
+    result = [None, None]
+    error = None
+    if dist.get_rank() == 0:
+        try:
+            result[0] = operation(*args)
+        except Exception as exc:
+            error = exc
+            result[1] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(result, src=0)
+    value, failure = result
+    if failure is not None:
+        raise RuntimeError(f"Checkpoint operation failed: {failure}") from error
+    return value
+
+
+def _checkpoint_has_all_files(path, world_size):
+    try:
+        for rank in range(world_size):
+            cursor_path = _data_checkpoint_path(path, rank)
+            if not stat.S_ISREG(os.stat(cursor_path).st_mode):
+                return False
+            # torch.save finishes its ZIP archive with a directory at the end.
+            with open(cursor_path, "rb") as cursor:
+                if not zipfile.is_zipfile(cursor):
+                    return False
+        metadata = dcp.FileSystemReader(path).read_metadata()
+        if not metadata.storage_data:
+            return False
+        shard_sizes = {}
+        for info in metadata.storage_data.values():
+            shard_sizes[info.relative_path] = max(
+                shard_sizes.get(info.relative_path, 0), info.offset + info.length
+            )
+        for name, size in shard_sizes.items():
+            shard = os.stat(os.path.join(path, name))
+            if not stat.S_ISREG(shard.st_mode) or shard.st_size < size:
+                return False
+        return True
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        NotADirectoryError,
+        EOFError,
+        pickle.UnpicklingError,
+    ):
+        return False
+
+
+def _make_checkpoint_staging_dir(path):
+    parent, name = os.path.split(path)
+    os.makedirs(parent, exist_ok=True)
+    return tempfile.mkdtemp(prefix=f".{name}.tmp-", dir=parent)
+
+
+def _publish_checkpoint(staging, path, world_size):
+    # Serialize the destination check and renames across writers sharing this directory.
+    with open(os.path.join(os.path.dirname(path), ".checkpoint.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.lexists(path):
+            if not os.path.isdir(path) or _checkpoint_has_all_files(path, world_size):
+                raise FileExistsError(f"Checkpoint already exists: {path}")
+            os.rename(path, f"{staging}.incomplete")
+        os.rename(staging, path)
+
+
 def save_checkpoint(path, *, model, optimizers, schedulers, data, step):
-    dcp.save(checkpoint_state(model, optimizers, schedulers, step), checkpoint_id=path)
-    # Each rank reads different data, so each saves its own position.
-    torch.save(data.state_dict(), os.path.join(path, f"data_rank{dist.get_rank()}.pt"))
+    path = os.path.abspath(path)
+    rank = dist.get_rank()
+    staging = _checkpoint_on_rank_zero(_make_checkpoint_staging_dir, path)
+    try:
+        dcp.save(
+            checkpoint_state(model, optimizers, schedulers, step), checkpoint_id=staging
+        )
+        # Publish only after every rank has finished saving its own data position.
+        error = None
+        try:
+            torch.save(data.state_dict(), _data_checkpoint_path(staging, rank))
+        except Exception as exc:
+            error = exc
+        failures = [None] * dist.get_world_size()
+        dist.all_gather_object(failures, str(error) if error is not None else None)
+        for failed_rank, failure in enumerate(failures):
+            if failure is not None:
+                raise RuntimeError(
+                    f"Failed to save data for rank {failed_rank} to {path}: {failure}"
+                ) from error
+        _checkpoint_on_rank_zero(_publish_checkpoint, staging, path, len(failures))
+    finally:
+        if rank == 0:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def load_checkpoint(path, *, model, optimizers, schedulers, data):
@@ -427,22 +528,37 @@ def load_checkpoint(path, *, model, optimizers, schedulers, data):
     for name, scheduler in schedulers.items():
         scheduler.load_state_dict(state[f"{name}_lr"])
     data.load_state_dict(
-        torch.load(
-            os.path.join(path, f"data_rank{dist.get_rank()}.pt"), weights_only=False
-        )
+        torch.load(_data_checkpoint_path(path, dist.get_rank()), weights_only=False)
     )
     return state["step"]
 
 
-def latest_checkpoint(checkpoint_dir):
-    if checkpoint_dir is None or not os.path.isdir(checkpoint_dir):
+def _find_latest_checkpoint(checkpoint_dir, world_size):
+    try:
+        names = os.listdir(checkpoint_dir)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    steps = [
-        int(name.removeprefix("step-"))
-        for name in os.listdir(checkpoint_dir)
-        if name.startswith("step-")
-    ]
-    return os.path.join(checkpoint_dir, f"step-{max(steps)}") if steps else None
+    steps = []
+    for name in names:
+        match = re.fullmatch(r"step-([0-9]+)", name)
+        if match is not None:
+            steps.append((int(match[1]), name))
+    for _, name in sorted(steps, reverse=True):
+        path = os.path.join(checkpoint_dir, name)
+        if _checkpoint_has_all_files(path, world_size):
+            return path
+    return None
+
+
+def latest_checkpoint(checkpoint_dir):
+    """Select the newest complete checkpoint, collectively if distributed."""
+    if checkpoint_dir is None:
+        return None
+    if dist.is_initialized():
+        return _checkpoint_on_rank_zero(
+            _find_latest_checkpoint, checkpoint_dir, dist.get_world_size()
+        )
+    return _find_latest_checkpoint(checkpoint_dir, 1)
 
 
 def main():
