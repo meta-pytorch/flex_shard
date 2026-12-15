@@ -24,7 +24,12 @@ from .placement_contract import (
     GradientReduction,
 )
 from .sharded_param import set_sharding_info
-from .utils import _get_single_placement, _set_param_on_module
+from .utils import (
+    _get_single_placement,
+    _module_path_common_prefix,
+    _set_param_on_module,
+    _strip_checkpoint_wrapped_module_path,
+)
 
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
@@ -168,7 +173,10 @@ class BucketSpec:
             on each chunk of the hidden states with a backward per chunk:
             such a call does not complete the group, so its outputs get no
             pre-backward hook, and its post-backward runs as soon as its input
-            grads are computed. Eager only.
+            grads are computed. The modules a bucket's hooks sit on become
+            ``FlexShardModule``s, as ``fully_shard`` makes the modules it shards
+            ``FSDPModule``s, and their methods act on it (``hook_modules``).
+            Eager only.
         placement_fn: Required callable that maps this bucket's
             ``(named_params, mesh)`` to per-parameter placements.
             The minimal eager path expects one ``Placement`` per parameter.
@@ -810,7 +818,7 @@ class ShardedBucketStorage:
         over its mesh's ranks, or with ``enable=False`` on its mesh's group.
 
         ``FlexShardModule.set_separate_reduce_scatter_group`` documents the
-        behavior and sets every bucket. ``reduce_meshes`` holds the reduce
+        behavior and sets its module's buckets. ``reduce_meshes`` holds the reduce
         meshes made so far, by device type and ranks, so buckets over the same
         ranks share one process group.
         """
@@ -857,7 +865,7 @@ class ShardedBucketStorage:
         """Set whether backward reduce-scatters this bucket's gradients.
 
         ``FlexShardModule.set_requires_gradient_sync`` documents the behavior
-        and sets every bucket.
+        and sets its module's buckets.
         """
         self._requires_gradient_sync = requires_gradient_sync
 
@@ -865,7 +873,7 @@ class ShardedBucketStorage:
         """Set whether a backward without gradient sync reshards this bucket.
 
         ``FlexShardModule.set_reshard_after_backward`` documents the behavior
-        and sets every bucket.
+        and sets its module's buckets.
         """
         self._reshard_after_backward = reshard_after_backward
 
@@ -895,8 +903,8 @@ class ShardedBucketStorage:
         """Unshard this bucket now and keep it unsharded, like FSDP2's
         ``FSDPModule.unshard()`` on its group, synchronously.
 
-        ``FlexShardModule.unshard`` documents the behavior and unshards every
-        bucket. Eager only.
+        ``FlexShardModule.unshard`` documents the behavior and unshards its
+        module's buckets. Eager only.
         """
         context, bucket = self._runtime()
         context.check_outside_backward("unshard")
@@ -906,24 +914,36 @@ class ShardedBucketStorage:
         """Reshard this bucket now, like FSDP2's ``FSDPModule.reshard()`` on
         its group, and release its prefetched unshard, if any.
 
-        Grads accumulated without sync stay. Unlike
-        ``FlexShardModule.reshard``, this keeps the bucket's backward state, so
-        a backward still to run re-gathers the bucket in its pre-backward hook.
-        Eager only.
+        Grads accumulated without sync stay, upcast if a backward that nothing
+        finished deferred their upcast, as FSDP2's post-backward does after
+        every call; e.g. ``torch.distributed.pipelining`` infers a stage's
+        shapes with a backward under manual backward finalization, then
+        reshards. The bucket keeps its backward state, so a backward still to
+        run re-gathers it in its pre-backward hook. A call of one of its
+        modules on its own whose forward is still open has no such hook
+        (``BucketRuntime.on_partial_input_grads``), so until that call's
+        backward, the bucket stays unsharded, with or without
+        reshard-after-forward; if that backward won't run, e.g. its loss is
+        dropped, ``FlexShardModule.reset_iter_state()`` reshards it. Eager
+        only.
         """
         context, bucket = self._runtime()
         context.check_outside_backward("reshard")
+        if bucket.group_pass is not None:
+            return
         context.release_pending_unshard(bucket)
         if bucket.is_unsharded:
             bucket.reshard()
+        bucket._set_unsharded_grad_dtypes(defer_upcast=False)
 
     def set_manual_reshard(self, enabled: bool) -> None:
         """Keep this bucket gathered until ``reshard()``, like FSDP2's
         ``set_manual_reshard`` on its group, without changing its reshard
         settings.
 
-        While enabled, only ``reshard()`` (or ``FlexShardModule.reshard()``)
-        reshards the bucket: reshard-after-forward, a forward without grad, a
+        While enabled, only ``reshard()``, on the storage or on a
+        FlexShardModule the bucket hooks, or ``reset_iter_state()`` reshards
+        the bucket: reshard-after-forward, a forward without grad, a
         backward without gradient sync under ``reshard_after_backward``, and a
         syncing backward, which otherwise always reshards, leave it gathered.
         With torchtitan's chunked loss, for example, the output projection
@@ -997,6 +1017,38 @@ class ShardedBucketStorage:
             )
         bucket.in_partial_backward = enabled
 
+    def hook_modules(self) -> list[nn.Module]:
+        """The modules ``flex_shard()`` makes ``FlexShardModule``s of this
+        bucket, whose forwards trigger its hooks: the modules its patterns name
+        or, for parameter patterns, the deepest module containing its params,
+        so one pre-forward unshard covers their accesses. A bucket with
+        "layers.0.attn.wq.weight" and "layers.0.mlp.w1.weight" gives
+        "layers.0". Containers without a forward, such as ``ModuleList``, give
+        way to their nearest ancestor that runs one. Under activation
+        checkpointing, it is the ``CheckpointWrapper`` whether the patterns
+        name it or its parameters, as ``fully_shard`` shards the wrapper; the
+        hooks themselves sit on the module it wraps."""
+        if self._hook_module_fqns:
+            return [self._module.get_submodule(fqn) for fqn in self._hook_module_fqns]
+        # Every name of a shared parameter counts, so the module contains each
+        # of its uses. Without the wrappers' internals, so a checkpointed
+        # module's parameters give its CheckpointWrapper, as its name does.
+        path = _module_path_common_prefix(
+            [
+                _strip_checkpoint_wrapped_module_path(".".join(fqn.split(".")[:-1]))
+                for info in self._param_infos.values()
+                for fqn in (info.fqn, *info.shared_fqns)
+            ]
+        )
+        modules = [self._module]
+        for part in path.split(".") if path else []:
+            modules.append(getattr(modules[-1], part))
+        module = next(
+            (m for m in reversed(modules) if type(m).forward is not nn.Module.forward),
+            modules[0],
+        )
+        return [module]
+
     def _runtime(self) -> tuple[BucketCommContext, BucketRuntime]:
         """This bucket's communication context and runtime, which exist once
         its storage is materialized."""
@@ -1019,7 +1071,9 @@ class ShardedBucketStorage:
         Right after this bucket unshards in its pre-forward hook, the listed
         buckets start their all-gathers, in order, unless they are unsharded
         already. Each stays in flight until its own hook takes it, or the
-        backward or ``FlexShardModule.reshard()`` releases it, so listing more
+        backward, its own ``reshard()``, on its storage or on a
+        FlexShardModule it hooks, or ``reset_iter_state()`` releases it, so
+        listing more
         buckets overlaps more communication and holds more unsharded buckets
         at once. Without a list, a bucket prefetches the next bucket in the
         learned forward order, one prefetch at a time; a list, even an empty
@@ -1059,8 +1113,9 @@ def _check_prefetch_buckets(
     for bucket in buckets:
         if not isinstance(bucket, ShardedBucketStorage):
             raise TypeError(
-                "Prefetch targets must be entries of "
-                f"FlexShardModule.sharded_bucket_storages, got {type(bucket).__name__}."
+                "Prefetch targets must be bucket storages, e.g. entries of the "
+                "root's sharded_bucket_storages or from bucket_storage_of(param), "
+                f"got {type(bucket).__name__}."
             )
     return buckets
 

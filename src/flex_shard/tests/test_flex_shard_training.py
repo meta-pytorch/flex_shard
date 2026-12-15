@@ -57,8 +57,10 @@ from .common import (
     flex_shard_transformer_model,
     make_test_sgd,
     make_transformer_model,
+    reshard_all,
     transformer_bucket_specs,
     transformer_inputs,
+    unshard_all,
 )
 
 
@@ -1257,9 +1259,10 @@ class TestFlexShardTraining(FSDPTest):
                 for _ in range(2):
                     optimizer.zero_grad(set_to_none=True)
                     reference_optimizer.zero_grad(set_to_none=True)
-                    handle = model.unshard(async_op=async_op)
+                    handles = unshard_all(model, async_op=async_op)
                     if async_op:
-                        handle.wait()
+                        for handle in handles:
+                            handle.wait()
                     for microbatch in range(2):
                         model.set_requires_gradient_sync(microbatch == 1)
                         x = torch.randn(4, 8, device=device_type)
@@ -1305,13 +1308,14 @@ class TestFlexShardTraining(FSDPTest):
             ],
         )
         (context,) = getattr(model, bucket_runtime._EAGER_COMM_CONTEXTS_ATTR).values()
-        handle = model.unshard(async_op=True)
+        handles = unshard_all(model, async_op=True)
         self.assertEqual(len(context.pending_unshards), 2)
         self.assertFalse(any(bucket.is_unsharded for bucket in context.buckets))
         x = torch.randn(4, 8, device=device_type)
         self.assertEqual(model(x), reference(x))
         self.assertEqual(context.pending_unshards, [])
-        handle.wait()
+        for handle in handles:
+            handle.wait()
         self.assertTrue(all(bucket.is_unsharded for bucket in context.buckets))
 
     def _two_bucket_mlp(self, mesh) -> torch.nn.Module:
@@ -1367,10 +1371,11 @@ class TestFlexShardTraining(FSDPTest):
                     mock.patch.object(dist, "all_gather_single", record),
                     torch.cuda.stream(stream),
                 ):
-                    handle = model.unshard(async_op=async_op)
+                    handles = unshard_all(model, async_op=async_op)
                     self.assertEqual(len(waits), 0)
                     if async_op:
-                        handle.wait()
+                        for handle in handles:
+                            handle.wait()
                 self.assertEqual(calls, [(stream, async_op)] * 2)
                 self.assertEqual(len(waits), 2 if async_op else 0)
                 torch.cuda.current_stream().wait_stream(stream)
@@ -1449,10 +1454,11 @@ class TestFlexShardTraining(FSDPTest):
                 model.parameters(), reference.parameters(), strict=True
             ):
                 self.assertTrue(torch.equal(param.grad, reference_param.grad.float()))
-            model.reshard()
-            model.unshard(async_op=True).wait()
+            reshard_all(model)
+            for handle in unshard_all(model, async_op=True):
+                handle.wait()
             check_unsharded_params()
-            model.reshard()
+            reshard_all(model)
 
     @skip_if_lt_x_gpu(2)
     def test_shard_all_gathers_in_place(self):
@@ -1677,8 +1683,9 @@ class TestFlexShardTraining(FSDPTest):
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         for _ in range(2):
-            model.unshard(async_op=True).wait()
-            model.reshard()
+            for handle in unshard_all(model, async_op=True):
+                handle.wait()
+            reshard_all(model)
         torch.cuda.synchronize()
         unshard_stream = context.unshard_stream.cuda_stream
         segments = [
@@ -1756,7 +1763,7 @@ class TestFlexShardTraining(FSDPTest):
                     last = idx == len(inputs) - 1
                     if mode == "per_bucket":
                         if last:
-                            model.reshard()  # keeps the accumulated grads
+                            reshard_all(model)  # keeps the accumulated grads
                         for storage in storages:
                             storage.set_requires_gradient_sync(last or storage is layer)
                     if mode == "keep":

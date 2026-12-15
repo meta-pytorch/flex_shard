@@ -18,7 +18,7 @@ from torch.testing._internal.common_utils import run_tests
 from .. import BucketSpec, flex_shard
 from ..custom_placements.shard import per_param_placements
 from ..flex_shard import bucket_runtime
-from .common import make_test_sgd
+from .common import make_test_sgd, unshard_all
 
 device_type = torch.device(get_devtype())
 
@@ -80,7 +80,7 @@ def _manual_finalization_step(model: torch.nn.Module, x: torch.Tensor) -> torch.
 
 def _async_unshard_step(model: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
     # As a multi-stage pipeline schedule: unshard ahead of the forward.
-    model.unshard(async_op=True)
+    unshard_all(model, async_op=True)
     return _sync_step(model, x)
 
 
