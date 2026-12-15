@@ -921,8 +921,10 @@ class ShardedBucketStorage:
         run re-gathers it in its pre-backward hook. A call of one of its
         modules on its own whose forward is still open has no such hook
         (``BucketRuntime.on_partial_input_grads``), so until that call's
-        backward, the bucket stays unsharded, as FSDP2's ``reshard()`` keeps
-        such a group (pytorch/pytorch#207708). Eager only.
+        backward, the bucket stays unsharded, with or without
+        reshard-after-forward; if that backward won't run, e.g. its loss is
+        dropped, ``FlexShardModule.reset_iter_state()`` reshards it. Eager
+        only.
         """
         context, bucket = self._runtime()
         context.check_outside_backward("reshard")

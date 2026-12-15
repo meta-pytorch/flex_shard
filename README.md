@@ -196,8 +196,10 @@ projection.
 - **Resharding.** Each parameter has a persistent unsharded `nn.Parameter`.
   `reshard_after_forward=True` frees it after forward and re-gathers it for
   backward, also under activation checkpointing; with `False`, call
-  `reshard()` on each `FlexShardModule` when no backward follows, as on each
-  `FSDPModule`.
+  `reshard()` on each `FlexShardModule` after a forward without grad, as on
+  each `FSDPModule`. After a forward with grad whose backward won't run, call
+  `reset_iter_state()` on the root, as in FSDP2: it reshards every bucket and
+  clears what that backward would have.
 - **Accumulation.** Call `model.set_requires_gradient_sync(is_last)` before each
   microbatch, as in FSDP2; `model.set_reshard_after_backward(False)` also keeps
   parameters gathered between microbatches. Both exist per bucket too.
@@ -221,7 +223,7 @@ projection.
   settings. Without grad, each call completes its forward and reshards, unless
   `set_manual_reshard` keeps the bucket gathered.
 - **Errors.** FlexShard doesn't recover: after a backward raises, the next
-  forward or `reshard()` raises too.
+  forward, `unshard()`, `reshard()` or `reset_iter_state()` raises too.
 
 `finalize_backward()` and `unshard()` take `async_op=True` and then return a
 handle.

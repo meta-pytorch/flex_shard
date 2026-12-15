@@ -155,13 +155,43 @@ class FlexShardModule:
         """Reshard this module's buckets, like FSDP2's ``FSDPModule.reshard()``
         (``ShardedBucketStorage.reshard``). Not recursive: as with FSDP2, call
         it on each FlexShardModule to reshard every bucket, e.g. after a
-        forward without reshard-after-forward that no backward follows. Until
-        then, ``module.parameters()`` returns their unsharded params, so zero
-        grads through the optimizer rather than ``module.zero_grad()``. Grads
+        forward without grad, such as evaluation, of buckets without
+        reshard-after-forward. After a forward with grad whose backward won't
+        run, call :meth:`reset_iter_state` on the root instead, which also
+        clears what that backward would have. Until then,
+        ``module.parameters()`` returns their unsharded params, so zero grads
+        through the optimizer rather than ``module.zero_grad()``. Grads
         accumulated without sync are kept.
         """
+        contexts = self._contexts()
+        for context in contexts:
+            context.check_no_raised_backward()
         for _, bucket in self._own_buckets():
             bucket.bucket_storage.reshard()
+
+    def reset_iter_state(self) -> None:
+        """Reshard every bucket of the ``flex_shard`` call and clear its
+        per-iteration state, like FSDP2's ``reset_iter_state()``: after a
+        forward with grad whose backward won't run, e.g. one whose output is
+        dropped, or a forward that raised. Without it, the next backward still
+        counts that forward's calls, so its buckets finish only at its end,
+        and the pending-backward flags it left change how later calls of a
+        module on its own finish.
+
+        It waits on in-flight reduce-scatters, drops pending prefetches,
+        reshards every bucket, keeping grads accumulated without sync, and
+        clears the trigger counts, open group forwards and pending-backward
+        flags that a backward or :meth:`finalize_backward` would have cleared.
+        Call it on the module ``flex_shard()`` sharded, outside backward.
+        Unlike FSDP2's, it doesn't recover from a backward that raised:
+        FlexShard's state is then undefined, and it raises.
+        """
+        if self is not self._root():
+            raise RuntimeError(
+                "FlexShard: call reset_iter_state() on the module flex_shard() sharded."
+            )
+        for context in self._contexts():
+            context.reset_iter_state()
 
     def set_manual_backward_finalization(self, enabled: bool) -> None:
         """Set whether the caller finalizes backward, like FSDP2's
@@ -227,9 +257,11 @@ class FlexShardModule:
         using the unsharded params directly. A forward finishes its buckets'
         all-gathers without it.
         """
+        # Every context, so a module without buckets of its own checks too.
+        for context in self._contexts():
+            context.check_outside_backward("unshard")
         started = []
         for context, bucket in self._own_buckets():
-            context.check_outside_backward("unshard")
             if not async_op or bucket.is_unsharded:
                 bucket.unshard(on_current_stream=True)
             else:

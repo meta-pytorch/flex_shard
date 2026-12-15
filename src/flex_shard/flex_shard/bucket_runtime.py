@@ -579,6 +579,33 @@ class BucketCommContext:
                 "leaves FlexShard's state undefined; restart training."
             )
 
+    def reset_iter_state(self) -> None:
+        """Reshard every bucket and clear the per-iteration state that a
+        backward or ``finalize_backward`` would have cleared, for
+        ``FlexShardModule.reset_iter_state``: prefetches, trigger counts, open
+        group forwards and pending-backward flags. Unsharded params keep their
+        grads, which may be accumulated without sync.
+
+        A backward left unfinished, e.g. under manual backward finalization,
+        may also have left grad upcasts deferred. Restore them, as FSDP2's
+        post-backward does after every call, so the next backward that starts
+        a grad without sync keeps the upcast.
+        """
+        if _in_backward():
+            raise RuntimeError("FlexShard: reset_iter_state() cannot run in backward.")
+        self.check_no_raised_backward()
+        self.take_pending_unshard(None)
+        self.wait_and_clear_reduce_grad_states(debug_fqn=None)
+        self.pending_finalization = None
+        # No backward follows the forwards so far.
+        self.outer_backward_pending = False
+        self.partial_backward_pending = False
+        for bucket in self.buckets:
+            if bucket.is_unsharded:
+                bucket.reshard()
+            bucket.reset_backward_state()
+            bucket._set_unsharded_grad_dtypes(defer_upcast=False)
+
     def wait_and_clear_reduce_grad_states(
         self,
         debug_fqn: str | None,
