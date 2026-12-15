@@ -28,6 +28,7 @@ from .utils import (
     _get_single_placement,
     _module_path_common_prefix,
     _set_param_on_module,
+    _strip_checkpoint_wrapped_module_path,
 )
 
 if TYPE_CHECKING:
@@ -1016,22 +1017,24 @@ class ShardedBucketStorage:
         bucket.in_partial_backward = enabled
 
     def hook_modules(self) -> list[nn.Module]:
-        """The modules whose forwards carry this bucket's hooks, which
-        ``flex_shard()`` makes ``FlexShardModule``s of this bucket: the modules
-        its patterns name or, for parameter patterns, the deepest module
-        containing its params, so one pre-forward unshard covers their
-        accesses. A bucket with "layers.0.attn.wq.weight" and
-        "layers.0.mlp.w1.weight" hooks "layers.0". Containers without a
-        forward, such as ``ModuleList``, give way to their nearest ancestor
-        that runs one. The hooks themselves sit inside activation checkpoint
-        wrappers."""
+        """The modules ``flex_shard()`` makes ``FlexShardModule``s of this
+        bucket, whose forwards trigger its hooks: the modules its patterns name
+        or, for parameter patterns, the deepest module containing its params,
+        so one pre-forward unshard covers their accesses. A bucket with
+        "layers.0.attn.wq.weight" and "layers.0.mlp.w1.weight" gives
+        "layers.0". Containers without a forward, such as ``ModuleList``, give
+        way to their nearest ancestor that runs one. Under activation
+        checkpointing, it is the ``CheckpointWrapper`` whether the patterns
+        name it or its parameters, as ``fully_shard`` shards the wrapper; the
+        hooks themselves sit on the module it wraps."""
         if self._hook_module_fqns:
             return [self._module.get_submodule(fqn) for fqn in self._hook_module_fqns]
         # Every name of a shared parameter counts, so the module contains each
-        # of its uses.
+        # of its uses. Without the wrappers' internals, so a checkpointed
+        # module's parameters give its CheckpointWrapper, as its name does.
         path = _module_path_common_prefix(
             [
-                ".".join(fqn.split(".")[:-1])
+                _strip_checkpoint_wrapped_module_path(".".join(fqn.split(".")[:-1]))
                 for info in self._param_infos.values()
                 for fqn in (info.fqn, *info.shared_fqns)
             ]

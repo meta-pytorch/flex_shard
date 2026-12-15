@@ -947,6 +947,40 @@ class TestFlexShardEagerRuntime(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "deepcopy of a FlexShard"):
                     copy.deepcopy(module)
 
+    def test_flex_shard_module_under_activation_checkpointing(self):
+        # Under activation checkpointing, a block's parameters and its name
+        # give the same FlexShardModule, its CheckpointWrapper, as fully_shard
+        # shards the wrapper, and its methods act on the block's bucket.
+        for patterns in (["0"], ["0.*"]):
+            with self.subTest(patterns=patterns), single_rank_cuda_mesh() as mesh:
+                torch.manual_seed(0)
+                reference = nn.Sequential(
+                    nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 8)),
+                    nn.Linear(8, 8),
+                ).cuda()
+                model = copy.deepcopy(reference)
+                model[0] = checkpoint_wrapper(model[0])
+                flex_shard(
+                    model,
+                    buckets=[_bucket(patterns, mesh, True), _bucket(["1"], mesh, True)],
+                )
+                block_bucket = _buckets(model)[0]
+                self.assertIsInstance(model[0], FlexShardModule)
+                self.assertNotIsInstance(
+                    model[0]._checkpoint_wrapped_module, FlexShardModule
+                )
+                model[0].unshard()
+                self.assertTrue(block_bucket.is_unsharded)
+                model[0].reshard()
+                self.assertFalse(block_bucket.is_unsharded)
+                x = torch.randn(4, 8, device="cuda")
+                model(x).sum().backward()
+                reference(x).sum().backward()
+                for (fqn, param), ref_param in zip(
+                    model.named_parameters(), reference.parameters(), strict=True
+                ):
+                    torch.testing.assert_close(param.grad, ref_param.grad, msg=fqn)
+
     def test_flex_shard_module_does_not_keep_the_root_alive(self):
         # Before materialization, when no runtime hook refers to a bucket, a
         # FlexShardModule holds its root only weakly.
