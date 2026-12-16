@@ -1730,6 +1730,12 @@ class _BucketUnshard(torch.autograd.Function):
     ) -> tuple[torch.Tensor, ...]:
         ctx.bucket = bucket
         ctx.call_id = call_id
+        ctx.set_output_grad_dtype(
+            *(
+                info.unsharded_grad_dtype if shard.requires_grad else None
+                for info, shard in zip(bucket.infos, local_shards, strict=True)
+            )
+        )
         with annotate(
             {
                 FSDP_PARAM_FQNS_META: tuple(info.fqn for info in bucket.infos),
@@ -1774,9 +1780,6 @@ class _BucketUnshard(torch.autograd.Function):
             # Frozen outputs still get zero grads, which eager never sees.
             trainable = [ctx.needs_input_grad[idx + 2] for idx in indices]
             infos = _promote_reduce_dtype_over_grads(grads, infos, trainable)
-            # Compile does not declare output grad dtypes, so grads arrive in
-            # each output's dtype; the reduce-scatter copy-in casts them to the
-            # bucket's reduce dtype as it copies.
             with annotate(
                 {
                     FSDP_PARAM_FQNS_META: tuple(info.fqn for info in infos),

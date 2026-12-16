@@ -17,6 +17,8 @@ import torch.nn.functional as F
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
 )
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.nn.utils.stateless import _reparametrize_module
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 from .. import (
@@ -1901,6 +1903,60 @@ class TestFlexShardEagerRuntime(TestCase):
                 "_c10d_functional.all_gather_into_tensor", subgraph_targets
             )
             self.assertNotIn("_c10d_functional.reduce_scatter_tensor", subgraph_targets)
+
+    def test_compile_preserves_fp32_output_grad_dtype(self):
+        class FP32WeightGrad(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, weight):
+                ctx.shape = weight.shape
+                return weight.float().sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad.expand(ctx.shape)
+
+        class WeightGradModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(8, 8, device="cuda"))
+
+            def forward(self):
+                return FP32WeightGrad.apply(self.weight) * 1.0001
+
+        for tracing_mode in ("dynamo", "make_fx"):
+            with (
+                self.subTest(tracing_mode=tracing_mode),
+                single_rank_cuda_mesh() as mesh,
+            ):
+                model = WeightGradModel()
+                flex_shard(
+                    model,
+                    buckets=[
+                        BucketSpec(
+                            ["*"],
+                            placement_fn=per_param_placements,
+                            mesh=mesh,
+                            mp_policy=MixedPrecisionPolicy(
+                                param_dtype=torch.bfloat16,
+                                reduce_dtype=torch.float32,
+                            ),
+                        )
+                    ],
+                )
+                if tracing_mode == "dynamo":
+                    torch.compile(model, backend="eager", fullgraph=True)().backward()
+                    grad = model.weight.grad
+                else:
+                    params = dict(model.named_parameters())
+
+                    def forward_backward(params):
+                        with _reparametrize_module(model, params):
+                            return torch.autograd.grad(model(), tuple(params.values()))
+
+                    graph = make_fx(forward_backward, tracing_mode="fake")(params)
+                    (grad,) = graph(params)
+                # The FP32 gradient must not round to the BF16 output dtype.
+                self.assertEqual(grad, torch.full_like(grad, 1.0001), rtol=0, atol=0)
 
     def test_torch_compile_frozen_params_do_not_widen_reduce_dtype(self):
         with single_rank_cuda_mesh() as mesh:
