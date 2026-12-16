@@ -249,17 +249,18 @@ class TestFlexShardCheckpointStateDict(TestCase):
         self.assertEqual(get_global_layout(model.weight), layout)
         self.assertEqual(get_global_layout(state_dict["weight"]), layout)
 
-    def test_unsupported_placement_declares_no_layout(self) -> None:
+    def test_placement_without_layout_warns(self) -> None:
+        # DCP would save each rank's shard as the full parameter.
         model = nn.Module()
         model.weight = nn.Parameter(torch.arange(24.0).view(2, 3, 4))
+        reason = "BucketedBlockShard distributed checkpointing supports only dims"
         with single_rank_cpu_mesh() as mesh:
-            _shard_model(model, BucketedBlockShard(dims=(0, 1)), mesh)
+            with self.assertWarnsRegex(UserWarning, f"weight: {reason}"):
+                _shard_model(model, BucketedBlockShard(dims=(0, 1)), mesh)
             state_dict = model.state_dict()
             self.assertIsNone(get_global_layout(model.weight))
             self.assertIsNone(get_global_layout(state_dict["weight"]))
-            with self.assertRaisesRegex(
-                NotImplementedError, "distributed checkpointing supports only dims"
-            ):
+            with self.assertRaisesRegex(NotImplementedError, reason):
                 set_state_dict_global_layouts(model, state_dict)
 
 

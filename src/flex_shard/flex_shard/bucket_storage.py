@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fnmatch
 import functools
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, TYPE_CHECKING
@@ -742,10 +743,12 @@ class ShardedBucketStorage:
     ) -> None:
         """Replace original module parameters with local storage views.
 
-        Each declares where it sits in the full parameter (``set_global_layout``),
-        unless its placement does not support distributed checkpointing.
+        Each declares where it sits in the full parameter (``set_global_layout``).
+        Parameters whose placement can't give a layout declare none, with a
+        warning.
         """
         rank, world_size = self._mesh.get_local_rank(), self._mesh.size()
+        fqns_without_layout: dict[str, list[str]] = {}
         for fqn, info in self._param_infos.items():
             typed_view = info.placement.make_local_storage_view(
                 self._byte_storage,
@@ -768,11 +771,24 @@ class ShardedBucketStorage:
                 outer_layout=info.outer_layout,
             )
             try:
-                set_global_layout(new_param, info.global_layout(rank, world_size))
-            except NotImplementedError:
-                pass
+                layout = info.global_layout(rank, world_size)
+            except NotImplementedError as e:
+                fqns_without_layout.setdefault(str(e), []).append(fqn)
+            else:
+                set_global_layout(new_param, layout)
             for name in (fqn, *info.shared_fqns):
                 _set_param_on_module(self._module, name, new_param)
+        if fqns_without_layout:
+            reasons = "; ".join(
+                f"{', '.join(fqns)}: {reason}"
+                for reason, fqns in fqns_without_layout.items()
+            )
+            warnings.warn(
+                "These FlexShard parameters declare no checkpoint layout, so DCP "
+                f"would save each rank's shard as the full parameter: {reasons} "
+                "To raise instead, call set_state_dict_global_layouts on the state "
+                "dict before saving."
+            )
 
     @property
     def byte_storage(self) -> torch.Tensor:

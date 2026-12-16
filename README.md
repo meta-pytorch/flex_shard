@@ -273,8 +273,12 @@ optimizer.load_state_dict(state_dict["optim"])
   supports Adam and AdamW. Code that builds optimizer state dicts itself can
   instead give each state with its parameter's shape the parameter's layout
   (`set_global_layout(state, get_global_layout(param))`).
-- Parameters whose placement doesn't implement `Placement.global_layout`
-  declare no layout, and `set_state_dict_global_layouts` raises for them.
+- Parameters whose placement can't give a layout (`Placement.global_layout`
+  raises `NotImplementedError`), such as `BucketedBlockShard(dims=(0, 1))`,
+  declare none, and `flex_shard()` warns about them: DCP would save each rank's
+  shard as the full parameter, without an error. `set_state_dict_global_layouts`
+  and `register_optimizer_checkpoint_hook` raise for them, so to fail instead,
+  call `set_state_dict_global_layouts(model, state_dict)` before saving.
 - The layouts are attributes of the state-dict tensors: after a copy, such as a
   `.to(dtype)` cast, call `set_state_dict_global_layouts` again. DCP's
   process-based `async_save` silently drops them; the default thread-based one
