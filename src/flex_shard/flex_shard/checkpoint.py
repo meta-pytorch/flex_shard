@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 
 from .flex_shard import FlexShardModule
-from .placement_contract import compose_global_layouts, GlobalLayout, set_global_layout
+from .placement_contract import GlobalLayout, set_global_layout
 from .sharded_param import is_flex_shard_param
 from .utils import _strip_checkpoint_wrapped_module_path
 
@@ -44,9 +44,7 @@ def get_flex_shard_global_layouts(module: nn.Module) -> dict[str, GlobalLayout]:
     for prefix, storage in storages:
         rank, world_size = storage._mesh.get_local_rank(), storage._mesh.size()
         for fqn, info in storage.param_infos.items():
-            layout = info.placement.global_layout(info, rank, world_size)
-            if info.outer_layout is not None:
-                layout = compose_global_layouts(info.outer_layout, layout)
+            layout = info.global_layout(rank, world_size)
             # ``state_dict()`` lists every name of a shared parameter, each as
             # its own detached tensor, so each name needs the layout.
             for shared_fqn in (fqn, *info.shared_fqns):
@@ -59,8 +57,9 @@ def set_state_dict_global_layouts(
 ) -> None:
     """Declare each FlexShard parameter's layout on its ``state_dict`` tensor.
 
-    Call on the state dict passed to both ``dcp.save`` and ``dcp.load``.
-    Without it, DCP treats each local shard as the full parameter. Parameters
+    ``module.state_dict()`` already declares them; call this on a state dict
+    whose tensors lost them, e.g. through a ``.to(dtype)`` cast. Without the
+    layouts, DCP treats each local shard as the full parameter. Parameters
     missing from ``state_dict`` are skipped.
     """
     for fqn, layout in get_flex_shard_global_layouts(module).items():

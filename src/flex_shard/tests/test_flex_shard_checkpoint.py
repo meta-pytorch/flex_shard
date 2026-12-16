@@ -110,12 +110,6 @@ def _shard_model(
     _attach_flex_shard_module_state(model, [storage])
 
 
-def _checkpoint_state_dict(model: nn.Module) -> dict[str, Any]:
-    state_dict = model.state_dict()
-    set_state_dict_global_layouts(model, state_dict)
-    return state_dict
-
-
 class TestFlexShardGlobalLayout(TestCase):
     def test_shard_uneven_and_empty_ranks(self) -> None:
         self.assertEqual(
@@ -198,7 +192,7 @@ class TestFlexShardCheckpointStateDict(TestCase):
         model.layer = checkpoint_wrapper(linear)
         with single_rank_cpu_mesh() as mesh:
             _shard_model(model.layer, Shard(0), mesh)
-            state_dict = _checkpoint_state_dict(model)
+            state_dict = model.state_dict()
             self.assertEqual(
                 get_global_layout(state_dict["layer.weight"]),
                 GlobalLayout((5, 4), ((0, 0),), ((0, 0),), ((5, 4),)),
@@ -207,7 +201,7 @@ class TestFlexShardCheckpointStateDict(TestCase):
             with TemporaryDirectory() as checkpoint_dir:
                 dcp.save(state_dict, checkpoint_id=checkpoint_dir, no_dist=True)
                 next(model.parameters()).detach().fill_(-1)
-                load_state_dict = _checkpoint_state_dict(model)
+                load_state_dict = model.state_dict()
                 dcp.load(load_state_dict, checkpoint_id=checkpoint_dir, no_dist=True)
                 model.load_state_dict(load_state_dict)
 
@@ -229,7 +223,7 @@ class TestFlexShardCheckpointStateDict(TestCase):
                 model, Shard(0), mesh, shared_names={"embed.weight": ["head.weight"]}
             )
             self.assertIs(model.head.weight, model.embed.weight)
-            state_dict = _checkpoint_state_dict(model)
+            state_dict = model.state_dict()
             layout = GlobalLayout((5, 4), ((0, 0),), ((0, 0),), ((5, 4),))
             for key in ("embed.weight", "head.weight"):
                 self.assertEqual(get_global_layout(state_dict[key]), layout)
@@ -237,32 +231,36 @@ class TestFlexShardCheckpointStateDict(TestCase):
             with TemporaryDirectory() as checkpoint_dir:
                 dcp.save(state_dict, checkpoint_id=checkpoint_dir, no_dist=True)
                 model.embed.weight.detach().fill_(-1)
-                load_state_dict = _checkpoint_state_dict(model)
+                load_state_dict = model.state_dict()
                 dcp.load(load_state_dict, checkpoint_id=checkpoint_dir, no_dist=True)
                 model.load_state_dict(load_state_dict)
 
             self.assertIs(model.head.weight, model.embed.weight)
             self.assertEqual(model.embed.weight, expected)
 
-    def test_state_dict_composes_declared_outer_layout(self) -> None:
+    def test_param_and_state_dict_compose_declared_outer_layout(self) -> None:
         model = nn.Module()
         model.weight = nn.Parameter(torch.empty(4, 3))
         layout = GlobalLayout((8, 3), ((4, 0),), ((0, 0),), ((4, 3),))
         set_global_layout(model.weight, layout)
         with single_rank_cpu_mesh() as mesh:
             _shard_model(model, Shard(0), mesh)
-            state_dict = _checkpoint_state_dict(model)
+            state_dict = model.state_dict()
+        self.assertEqual(get_global_layout(model.weight), layout)
         self.assertEqual(get_global_layout(state_dict["weight"]), layout)
 
-    def test_unsupported_placement_raises(self) -> None:
+    def test_unsupported_placement_declares_no_layout(self) -> None:
         model = nn.Module()
         model.weight = nn.Parameter(torch.arange(24.0).view(2, 3, 4))
         with single_rank_cpu_mesh() as mesh:
             _shard_model(model, BucketedBlockShard(dims=(0, 1)), mesh)
+            state_dict = model.state_dict()
+            self.assertIsNone(get_global_layout(model.weight))
+            self.assertIsNone(get_global_layout(state_dict["weight"]))
             with self.assertRaisesRegex(
                 NotImplementedError, "distributed checkpointing supports only dims"
             ):
-                _checkpoint_state_dict(model)
+                set_state_dict_global_layouts(model, state_dict)
 
 
 def _adam_step(model: nn.Module, optimizer: torch.optim.Optimizer) -> None:
@@ -475,10 +473,7 @@ class _OptimizerCheckpointRoundTrip(FSDPTest):
 
     def _checkpoint(self, backend: str, trained: _Trained) -> dict[str, Any]:
         model, optimizer = trained
-        model_state_dict = model.state_dict()
-        if backend == "flex_shard":
-            set_state_dict_global_layouts(model, model_state_dict)
-        return {"model": model_state_dict, "optim": optimizer.state_dict()}
+        return {"model": model.state_dict(), "optim": optimizer.state_dict()}
 
     def _round_trip(
         self,

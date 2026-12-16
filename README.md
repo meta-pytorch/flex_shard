@@ -242,20 +242,20 @@ expert parallelism, goes in as that plain local tensor, declared before
 
 ## Distributed checkpoints
 
-A FlexShard `state_dict()` holds local shards. For PyTorch distributed
-checkpointing (DCP), declare where each shard sits in the full tensor:
+A FlexShard `state_dict()` holds local shards. Each sharded parameter, and
+its tensor in `model.state_dict()`, declares where it sits in the full tensor
+(`get_global_layout`), as PyTorch distributed checkpointing (DCP) reads it. For
+the optimizer's states, register a hook:
 
 ```python
 import torch.distributed.checkpoint as dcp
-from flex_shard import register_optimizer_checkpoint_hook, set_state_dict_global_layouts
+from flex_shard import register_optimizer_checkpoint_hook
 
 register_optimizer_checkpoint_hook(optimizer, model)  # once, after flex_shard()
 
 
 def checkpoint_state_dict():
-    model_state_dict = model.state_dict()
-    set_state_dict_global_layouts(model, model_state_dict)
-    return {"model": model_state_dict, "optim": optimizer.state_dict()}
+    return {"model": model.state_dict(), "optim": optimizer.state_dict()}
 
 
 dcp.save(checkpoint_state_dict(), checkpoint_id=path)
@@ -270,7 +270,11 @@ optimizer.load_state_dict(state_dict["optim"])
   GPUs, and FSDP2 checkpoints of the same model load into FlexShard and back.
 - As with any `dcp.load` into `optimizer.state_dict()`, the optimizer needs its
   states first, for example from a step with zero gradients. The optimizer hook
-  supports Adam and AdamW.
+  supports Adam and AdamW. Code that builds optimizer state dicts itself can
+  instead give each state with its parameter's shape the parameter's layout
+  (`set_global_layout(state, get_global_layout(param))`).
+- Parameters whose placement doesn't implement `Placement.global_layout`
+  declare no layout, and `set_state_dict_global_layouts` raises for them.
 - The layouts are attributes of the state-dict tensors: after a copy, such as a
   `.to(dtype)` cast, call `set_state_dict_global_layouts` again. DCP's
   process-based `async_save` silently drops them; the default thread-based one

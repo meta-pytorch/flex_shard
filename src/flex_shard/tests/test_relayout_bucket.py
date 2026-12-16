@@ -11,7 +11,7 @@ from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTest
 from torch.testing._internal.common_utils import run_tests
 
-from .. import flex_shard, relayout_bucket
+from .. import flex_shard, get_global_layout, relayout_bucket
 from ..custom_placements.owned import (
     BucketedOwned,
     make_bucketed_owned_full_param_placement_fn,
@@ -43,7 +43,7 @@ class TestRelayoutBucket(FSDPTest):
             with self.subTest(param_dtype=mp_policy.param_dtype):
                 moved = self._train(mesh, mp_policy, relayout=True)
                 reference = self._train(mesh, mp_policy, relayout=False)
-                for name in ("placements", "local_params"):
+                for name in ("placements", "layouts", "local_params"):
                     self.assertEqual(moved[name], reference[name], name)
                 for step, (a, b) in enumerate(
                     zip(moved["outputs"], reference["outputs"], strict=True)
@@ -148,8 +148,13 @@ class TestRelayoutBucket(FSDPTest):
                 }
             optim.step()
             optim.zero_grad()
+        layouts = {
+            name: get_global_layout(param) for name, param in model.named_parameters()
+        }
+        self.assertNotIn(None, layouts.values())
         return {
             "placements": placements,
+            "layouts": layouts,
             "local_params": {k: v.tolist() for k, v in local_params.items()},
             "outputs": outputs,
             "grads": grads,

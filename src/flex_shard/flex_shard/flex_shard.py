@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import weakref
 from dataclasses import dataclass, field, replace
-from typing import cast, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -34,6 +34,7 @@ from .bucket_storage import (
     PlacementFn,
     ShardedBucketStorage,
 )
+from .placement_contract import get_global_layout, set_global_layout
 from .sharded_param import is_flex_shard_param
 from .utils import (
     _get_device_from_mesh,
@@ -801,12 +802,34 @@ def _check_not_already_flex_sharded(module: nn.Module) -> None:
             )
 
 
+def _declare_state_dict_layouts(
+    module: nn.Module, state_dict: dict[str, Any], prefix: str, local_metadata: Any
+) -> None:
+    """``state_dict`` post-hook of a module owning FlexShard parameters: give
+    each parameter's state-dict tensor, which ``state_dict()`` detaches without
+    the parameter's attributes, the layout the parameter declares, so DCP saves
+    and loads it as the shard it is."""
+    for name, param in module.named_parameters(recurse=False, remove_duplicate=False):
+        layout = get_global_layout(param) if is_flex_shard_param(param) else None
+        if layout is not None and prefix + name in state_dict:
+            set_global_layout(state_dict[prefix + name], layout)
+
+
 def _attach_flex_shard_module_state(
     module: nn.Module,
     bucket_storages: list[ShardedBucketStorage],
 ) -> FlexShardModule:
-    """Attach FlexShard ownership state to the root, and make it and each
-    module a bucket's hooks sit on FlexShardModules of their buckets."""
+    """Attach FlexShard ownership state to the root, make it and each module a
+    bucket's hooks sit on FlexShardModules of their buckets, and make each
+    module owning a sharded parameter declare its layout in ``state_dict()``."""
+    param_owners = {
+        ParamOwnerRef.resolve(module, name).module
+        for bucket_storage in bucket_storages
+        for info in bucket_storage.param_infos.values()
+        for name in (info.fqn, *info.shared_fqns)
+    }
+    for owner in param_owners:
+        owner.register_state_dict_post_hook(_declare_state_dict_layouts)
     setattr(module, _SHARDED_BUCKET_STORAGES_ATTR, bucket_storages)
     setattr(module, _EAGER_HOOKS_INSTALLED_ATTR, False)
     own_bucket_indices: dict[nn.Module, list[int]] = {module: []}

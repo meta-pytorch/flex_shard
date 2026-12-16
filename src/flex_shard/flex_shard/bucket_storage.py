@@ -18,10 +18,12 @@ import torch.nn as nn
 from torch._prims_common import make_contiguous_strides_for
 
 from .placement_contract import (
+    compose_global_layouts,
     get_global_layout,
     get_partial_grad_group,
     GradientReduceOp,
     GradientReduction,
+    set_global_layout,
 )
 from .sharded_param import set_sharding_info
 from .utils import (
@@ -323,6 +325,19 @@ class ParamInfo:
     def placement(self) -> Placement:
         """The single placement supported by the minimal eager path."""
         return _get_single_placement(self.placements)
+
+    def global_layout(self, rank: int, world_size: int) -> GlobalLayout:
+        """Return where ``rank``'s local shard sits in the full parameter: the
+        placement's layout, inside the outer layout declared before
+        ``flex_shard()``, if any.
+
+        Raises ``NotImplementedError`` if the placement does not implement
+        ``Placement.global_layout``.
+        """
+        layout = self.placement.global_layout(self, rank, world_size)
+        if self.outer_layout is not None:
+            layout = compose_global_layouts(self.outer_layout, layout)
+        return layout
 
     @property
     def unsharded_dtype(self) -> torch.dtype:
@@ -725,7 +740,12 @@ class ShardedBucketStorage:
         self,
         expected_device: torch.device,
     ) -> None:
-        """Replace original module parameters with local storage views."""
+        """Replace original module parameters with local storage views.
+
+        Each declares where it sits in the full parameter (``set_global_layout``),
+        unless its placement does not support distributed checkpointing.
+        """
+        rank, world_size = self._mesh.get_local_rank(), self._mesh.size()
         for fqn, info in self._param_infos.items():
             typed_view = info.placement.make_local_storage_view(
                 self._byte_storage,
@@ -747,6 +767,10 @@ class ShardedBucketStorage:
                 mesh=self._mesh,
                 outer_layout=info.outer_layout,
             )
+            try:
+                set_global_layout(new_param, info.global_layout(rank, world_size))
+            except NotImplementedError:
+                pass
             for name in (fqn, *info.shared_fqns):
                 _set_param_on_module(self._module, name, new_param)
 
